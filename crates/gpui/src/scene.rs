@@ -112,12 +112,12 @@ impl CanvasCapabilities {
         }
     }
 
-    /// Default WGPU capabilities (requires Linux/portable host validation).
+    /// Canvas subtree capture through the native WGPU renderer.
     pub const fn wgpu_default() -> Self {
         Self {
             backend: CanvasBackendKind::Wgpu,
-            supports_subtree_capture: false,
-            supports_custom_effects: false,
+            supports_subtree_capture: true,
+            supports_custom_effects: true,
             max_capture_dimension: 4096,
             max_capture_bytes: 64 * 1024 * 1024,
             max_active_captures: 8,
@@ -152,7 +152,9 @@ pub struct CanvasEffectPass {
     pub shader_label: SharedString,
     /// Metal Shading Language source compiled on Apple backends.
     pub metal_source: Option<SharedString>,
-    /// WGSL source compiled on WGPU backends.
+    /// WGSL source compiled on WGPU backends. Group 0 contains the uniforms,
+    /// captured texture, and sampler at bindings 0, 1, and 2 respectively.
+    /// The renderer draws a fullscreen triangle, clipped to the effect bounds.
     pub wgsl_source: Option<SharedString>,
     /// Vertex shader entry point name (e.g. `"vs_main"`).
     pub vertex_entry: SharedString,
@@ -274,6 +276,9 @@ impl Scene {
         }
         if !capture.scale_factor.is_finite() || capture.scale_factor <= 0.0 {
             return Err("invalid canvas capture scale factor");
+        }
+        if capture.effect_pass.uniforms.len() > 4096 {
+            return Err("canvas effect uniforms exceed 4096 bytes");
         }
         let w = capture.bounds.size.width.0;
         let h = capture.bounds.size.height.0;

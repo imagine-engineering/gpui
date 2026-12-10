@@ -16,6 +16,10 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+#[cfg(not(target_family = "wasm"))]
+#[path = "canvas_effect.rs"]
+mod canvas_effect;
+
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
@@ -225,12 +229,10 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// Read by the headless renderer to create its render target.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
+    #[cfg(not(target_family = "wasm"))]
     target_format: wgpu::TextureFormat,
+    #[cfg(not(target_family = "wasm"))]
+    canvas_effects: Option<canvas_effect::CanvasEffects>,
     max_texture_size: u32,
 }
 
@@ -1088,7 +1090,10 @@ impl WgpuRenderer {
     }
 
     pub fn canvas_capabilities(&self) -> gpui::CanvasCapabilities {
-        gpui::CanvasCapabilities::wgpu_default()
+        #[cfg(not(target_family = "wasm"))]
+        return gpui::CanvasCapabilities::wgpu_default();
+        #[cfg(target_family = "wasm")]
+        return gpui::CanvasCapabilities::unsupported();
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
@@ -1305,11 +1310,10 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(
-                not(target_family = "wasm"),
-                any(test, feature = "bench-support", feature = "test-support")
-            ))]
+            #[cfg(not(target_family = "wasm"))]
             target_format,
+            #[cfg(not(target_family = "wasm"))]
+            canvas_effects: None,
             max_texture_size,
         }
     }
@@ -1323,6 +1327,11 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.target_format = surface_format;
+            self.canvas_effects = None;
+        }
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -1371,11 +1380,33 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame(scene, target_view, size, clear_color, queries)
-            .inspect_err(|_| {
-                // Queue writes are staged before encoding; flush them even if the frame fails.
-                self.resources.queue.submit(std::iter::empty());
-            })
+        #[cfg(not(target_family = "wasm"))]
+        if !scene.canvas_captures().is_empty() {
+            match self.record_canvas_frame(scene, target_view, size, clear_color) {
+                Ok(true) => return Ok(()),
+                Ok(false) => (),
+                Err(error) => {
+                    if let Some(effects) = &mut self.canvas_effects {
+                        effects.release_target();
+                    }
+                    warn!("Canvas WGPU capture fell back to ordinary paint: {error:#}");
+                }
+            }
+        } else if let Some(effects) = &mut self.canvas_effects {
+            effects.release_target();
+        }
+
+        self.record_frame(
+            scene,
+            target_view,
+            size,
+            wgpu::LoadOp::Clear(clear_color),
+            queries,
+        )
+        .inspect_err(|_| {
+            // Queue writes are staged before encoding; flush them even if the frame fails.
+            self.resources.queue.submit(std::iter::empty());
+        })
     }
 
     fn record_frame(
@@ -1383,7 +1414,7 @@ impl WgpuRendererCore {
         scene: &Scene,
         frame_view: &wgpu::TextureView,
         size: Size<DevicePixels>,
-        clear_color: wgpu::Color,
+        color_load: wgpu::LoadOp<wgpu::Color>,
         mut queries: Option<&mut (dyn FrameQueries + 'static)>,
     ) -> Result<()> {
         let mut instance_offset = 0;
@@ -1445,7 +1476,7 @@ impl WgpuRendererCore {
                     view: frame_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
+                        load: color_load,
                         store: wgpu::StoreOp::Store,
                     },
                     depth_slice: None,
