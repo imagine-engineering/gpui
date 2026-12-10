@@ -5425,8 +5425,8 @@ impl Window {
 
     /// Paints the live child once and applies a bounded linear filter chain.
     ///
-    /// Metal currently executes intermediate stages. Other renderers retain
-    /// ordinary child paint when a chain with intermediate stages is requested.
+    /// Metal, native WGPU and Direct3D 11 execute intermediate stages. Other
+    /// renderers retain ordinary child paint when intermediate stages are requested.
     pub fn paint_canvas_effect_chain<R>(
         &mut self,
         id: crate::CanvasCaptureId,
@@ -5446,7 +5446,12 @@ impl Window {
         let start_op = self.next_frame.scene.begin_canvas_capture();
         let result = paint_children(self);
         if !chain.stages.is_empty()
-            && self.canvas_capabilities().backend != crate::CanvasBackendKind::Metal
+            && !matches!(
+                self.canvas_capabilities().backend,
+                crate::CanvasBackendKind::Metal
+                    | crate::CanvasBackendKind::Wgpu
+                    | crate::CanvasBackendKind::DirectX,
+            )
         {
             return Err("Canvas intermediate stages are unavailable on this renderer");
         }

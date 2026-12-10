@@ -1,6 +1,9 @@
 use super::{DirectXRendererDevices, RENDER_TARGET_FORMAT, update_buffer};
 use anyhow::{Context as _, Result, ensure};
-use gpui::{CanvasCapabilities, CanvasCaptureSampling, CanvasEffectPass, SharedString};
+use gpui::{
+    CanvasCapabilities, CanvasCaptureRange, CanvasCaptureSampling, CanvasEffectPass,
+    CanvasEffectStage, CanvasStageFormat, SharedString,
+};
 use std::{collections::HashMap, ffi::CString, slice};
 use windows::{
     Win32::{
@@ -22,13 +25,18 @@ use windows::{
                 ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
                 ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
             },
-            Dxgi::Common::DXGI_SAMPLE_DESC,
+            Dxgi::Common::{
+                DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                DXGI_SAMPLE_DESC,
+            },
         },
     },
     core::{PCSTR, s},
 };
 
+#[derive(Clone)]
 pub(super) struct CanvasTarget {
+    format: DXGI_FORMAT,
     dimensions: (u32, u32),
     pub(super) render: ID3D11RenderTargetView,
     sample: ID3D11ShaderResourceView,
@@ -44,6 +52,7 @@ struct CanvasPipeline {
 #[derive(Default)]
 pub(super) struct CanvasDirectXState {
     target: Option<CanvasTarget>,
+    stages: Vec<CanvasTarget>,
     pipelines: HashMap<(SharedString, SharedString, SharedString), Result<CanvasPipeline, String>>,
     composite: Option<(ID3D11BlendState, ID3D11RasterizerState)>,
     uniform_buffer: Option<(ID3D11Buffer, Vec<u8>)>,
@@ -52,29 +61,37 @@ pub(super) struct CanvasDirectXState {
 impl CanvasDirectXState {
     pub(super) fn release_target(&mut self) {
         self.target = None;
+        self.stages.clear();
     }
 
-    pub(super) fn target(
+    pub(super) fn prepare_targets(
         &mut self,
         device: &ID3D11Device,
         width: u32,
         height: u32,
         sampling: CanvasCaptureSampling,
-    ) -> Result<&CanvasTarget> {
+        stages: &[&CanvasEffectStage],
+    ) -> Result<ID3D11RenderTargetView> {
+        let limits = CanvasCapabilities::directx_default();
+        let total_bytes = sampling
+            .texture_bytes(width, height, 4)
+            .and_then(|capture_bytes| {
+                stages.iter().try_fold(capture_bytes, |total, stage| {
+                    total.checked_add(stage.texture_bytes()?)
+                })
+            });
+        ensure!(
+            width > 0
+                && height > 0
+                && width <= limits.max_capture_dimension
+                && height <= limits.max_capture_dimension
+                && total_bytes.is_some_and(|bytes| bytes <= limits.max_capture_bytes),
+            "Canvas target plan exceeds DirectX capture limits"
+        );
         let mip_levels = sampling.mip_levels(width, height);
         if self.target.as_ref().is_none_or(|target| {
             target.dimensions != (width, height) || target.mip_sample.is_some() != (mip_levels > 1)
         }) {
-            let limits = CanvasCapabilities::directx_default();
-            ensure!(width > 0 && height > 0, "empty Canvas target");
-            ensure!(
-                width <= limits.max_capture_dimension
-                    && height <= limits.max_capture_dimension
-                    && sampling
-                        .texture_bytes(width, height, 4)
-                        .is_some_and(|bytes| bytes <= limits.max_capture_bytes),
-                "Canvas target exceeds DirectX capture limits"
-            );
             if mip_levels > 1 {
                 let support = unsafe { device.CheckFormatSupport(RENDER_TARGET_FORMAT)? };
                 ensure!(
@@ -82,26 +99,55 @@ impl CanvasDirectXState {
                     "Canvas capture format does not support Direct3D mipmaps"
                 );
             }
-            self.target = Some(create_target(device, width, height, mip_levels)?);
+            self.target = Some(create_target(
+                device,
+                width,
+                height,
+                mip_levels,
+                RENDER_TARGET_FORMAT,
+            )?);
         }
-        self.target
+        if self.stages.len() != stages.len()
+            || self.stages.iter().zip(stages).any(|(target, stage)| {
+                target.dimensions != (stage.size.width, stage.size.height)
+                    || target.format != stage_format(stage)
+            })
+        {
+            self.stages.clear();
+            self.stages = stages
+                .iter()
+                .map(|stage| {
+                    create_target(
+                        device,
+                        stage.size.width,
+                        stage.size.height,
+                        1,
+                        stage_format(stage),
+                    )
+                })
+                .collect::<Result<_>>()?;
+        }
+        Ok(self
+            .target
             .as_ref()
-            .context("missing Canvas capture target")
+            .context("missing Canvas capture target")?
+            .render
+            .clone())
     }
 
     fn pipeline(
         &mut self,
         device: &ID3D11Device,
-        pass: &CanvasEffectPass,
+        source: Option<&SharedString>,
+        vertex: &SharedString,
+        fragment: &SharedString,
     ) -> Result<CanvasPipeline> {
-        let source = pass
-            .hlsl_source
-            .clone()
-            .context("missing Canvas HLSL shader source")?;
         let key = (
-            source,
-            pass.vertex_entry.clone(),
-            pass.fragment_entry.clone(),
+            source
+                .cloned()
+                .context("missing Canvas HLSL shader source")?,
+            vertex.clone(),
+            fragment.clone(),
         );
         let shader = self
             .pipelines
@@ -118,17 +164,83 @@ impl CanvasDirectXState {
         devices: &DirectXRendererDevices,
         render_target: &ID3D11RenderTargetView,
         sampler: Option<&ID3D11SamplerState>,
-        pass: &CanvasEffectPass,
-        sampling: CanvasCaptureSampling,
+        capture: &CanvasCaptureRange,
+        stage_offset: usize,
     ) -> Result<()> {
-        let pipeline = self.pipeline(&devices.device, pass)?;
+        let pass = &capture.effect_pass;
         let target = self
             .target
             .as_ref()
             .context("missing Canvas capture target")?;
-        let Some(scissor) = scissor(pass, target.dimensions) else {
+        let dimensions = target.dimensions;
+        let Some(clip) = scissor(pass, dimensions) else {
             return Ok(());
         };
+        let original = if capture.sampling == CanvasCaptureSampling::Mipmapped
+            && let Some(mip_sample) = &target.mip_sample
+        {
+            let context = &devices.device_context;
+            unsafe {
+                // Unbind the original render target before generating lower levels.
+                context.OMSetRenderTargets(None, None);
+                context.GenerateMips(mip_sample);
+            }
+            mip_sample.clone()
+        } else {
+            target.sample.clone()
+        };
+
+        let device = &devices.device;
+        let composite = self.pipeline(
+            device,
+            pass.hlsl_source.as_ref(),
+            &pass.vertex_entry,
+            &pass.fragment_entry,
+        )?;
+        let intermediate = capture
+            .stages
+            .iter()
+            .map(|stage| {
+                self.pipeline(
+                    device,
+                    stage.hlsl_source.as_ref(),
+                    &stage.vertex_entry,
+                    &stage.fragment_entry,
+                )
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let targets = self.stages[stage_offset..stage_offset + capture.stages.len()].to_vec();
+        let mut source = original.clone();
+        for ((stage, pipeline), target) in capture.stages.iter().zip(&intermediate).zip(&targets) {
+            self.draw(
+                devices,
+                CanvasDraw {
+                    target: &target.render,
+                    dimensions: target.dimensions,
+                    clip: None,
+                    pipeline,
+                    uniforms: &stage.uniforms,
+                    textures: [&source, &original],
+                    sampler,
+                },
+            )?;
+            source = target.sample.clone();
+        }
+        self.draw(
+            devices,
+            CanvasDraw {
+                target: render_target,
+                dimensions,
+                clip: Some(clip),
+                pipeline: &composite,
+                uniforms: &pass.uniforms,
+                textures: [&source, &original],
+                sampler,
+            },
+        )
+    }
+
+    fn draw(&mut self, devices: &DirectXRendererDevices, draw: CanvasDraw<'_>) -> Result<()> {
         let device = &devices.device;
         let context = &devices.device_context;
         if self.composite.is_none() {
@@ -138,7 +250,7 @@ impl CanvasDirectXState {
             .composite
             .as_ref()
             .context("missing Canvas render state")?;
-        let uniform_size = pass.uniforms.len().max(16).next_multiple_of(16);
+        let uniform_size = draw.uniforms.len().max(16).next_multiple_of(16);
         ensure!(
             uniform_size <= 65_536,
             "Canvas uniform buffer exceeds Direct3D limit"
@@ -167,44 +279,63 @@ impl CanvasDirectXState {
             .as_mut()
             .context("missing Canvas uniforms")?;
         bytes.fill(0);
-        bytes[..pass.uniforms.len()].copy_from_slice(&pass.uniforms);
+        bytes[..draw.uniforms.len()].copy_from_slice(draw.uniforms);
         update_buffer(context, uniforms, bytes)?;
 
+        let (width, height) = draw.dimensions;
+        let clip = draw.clip.unwrap_or(RECT {
+            left: 0,
+            top: 0,
+            right: width as i32,
+            bottom: height as i32,
+        });
         unsafe {
-            // Unbind the capture as a render target before sampling it. D3D11
-            // orders both uses on the immediate context without explicit barriers.
             let rasterizer_state = context.RSGetState().ok();
-            context.OMSetRenderTargets(Some(&[Some(render_target.clone())]), None);
-            let sample = if sampling == CanvasCaptureSampling::Mipmapped
-                && let Some(mip_sample) = &target.mip_sample
-            {
-                context.GenerateMips(mip_sample);
-                mip_sample
-            } else {
-                &target.sample
-            };
+            context.OMSetRenderTargets(Some(&[Some(draw.target.clone())]), None);
+            if draw.clip.is_none() {
+                context.ClearRenderTargetView(draw.target, &[0.; 4]);
+            }
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
-                Width: target.dimensions.0 as f32,
-                Height: target.dimensions.1 as f32,
+                Width: width as f32,
+                Height: height as f32,
                 MaxDepth: 1.0,
                 ..Default::default()
             }]));
             context.RSSetState(rasterizer);
-            context.RSSetScissorRects(Some(&[scissor]));
+            context.RSSetScissorRects(Some(&[clip]));
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            context.VSSetShader(&pipeline.vertex, None);
-            context.PSSetShader(&pipeline.fragment, None);
-            context.OMSetBlendState(blend, None, u32::MAX);
+            context.VSSetShader(&draw.pipeline.vertex, None);
+            context.PSSetShader(&draw.pipeline.fragment, None);
+            context.OMSetBlendState(draw.clip.is_some().then_some(blend), None, u32::MAX);
             context.OMSetDepthStencilState(None, 0);
             context.VSSetConstantBuffers(0, Some(&[Some(uniforms.clone())]));
             context.PSSetConstantBuffers(0, Some(&[Some(uniforms.clone())]));
-            context.PSSetSamplers(0, Some(&[sampler.cloned()]));
-            context.PSSetShaderResources(0, Some(&[Some(sample.clone())]));
+            context.PSSetSamplers(0, Some(&[draw.sampler.cloned()]));
+            context
+                .PSSetShaderResources(0, Some(&draw.textures.map(|texture| Some(texture.clone()))));
             context.Draw(3, 0);
-            context.PSSetShaderResources(0, Some(&[None]));
+            // A stage output can be bound as an input by the next draw.
+            context.PSSetShaderResources(0, Some(&[None, None]));
             context.RSSetState(rasterizer_state.as_ref());
         }
         Ok(())
+    }
+}
+
+struct CanvasDraw<'a> {
+    target: &'a ID3D11RenderTargetView,
+    dimensions: (u32, u32),
+    clip: Option<RECT>,
+    pipeline: &'a CanvasPipeline,
+    uniforms: &'a [u8],
+    textures: [&'a ID3D11ShaderResourceView; 2],
+    sampler: Option<&'a ID3D11SamplerState>,
+}
+
+fn stage_format(stage: &CanvasEffectStage) -> DXGI_FORMAT {
+    match stage.format {
+        CanvasStageFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
+        CanvasStageFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
     }
 }
 
@@ -213,13 +344,14 @@ fn create_target(
     width: u32,
     height: u32,
     mip_levels: u32,
+    format: DXGI_FORMAT,
 ) -> Result<CanvasTarget> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: width,
         Height: height,
         MipLevels: mip_levels,
         ArraySize: 1,
-        Format: RENDER_TARGET_FORMAT,
+        Format: format,
         SampleDesc: DXGI_SAMPLE_DESC {
             Count: 1,
             Quality: 0,
@@ -243,11 +375,12 @@ fn create_target(
         device.CreateRenderTargetView(&texture, None, Some(&mut render))?;
     }
     Ok(CanvasTarget {
+        format,
         dimensions: (width, height),
         render: render.context("creating Canvas render target view")?,
-        sample: create_sample_view(device, &texture, 1)?,
+        sample: create_sample_view(device, &texture, 1, format)?,
         mip_sample: (mip_levels > 1)
-            .then(|| create_sample_view(device, &texture, mip_levels))
+            .then(|| create_sample_view(device, &texture, mip_levels, format))
             .transpose()?,
     })
 }
@@ -256,9 +389,10 @@ fn create_sample_view(
     device: &ID3D11Device,
     texture: &ID3D11Texture2D,
     mip_levels: u32,
+    format: DXGI_FORMAT,
 ) -> Result<ID3D11ShaderResourceView> {
     let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-        Format: RENDER_TARGET_FORMAT,
+        Format: format,
         ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
         Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
             Texture2D: D3D11_TEX2D_SRV {

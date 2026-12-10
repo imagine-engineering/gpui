@@ -423,6 +423,90 @@ mod tests {
     }
 
     #[test]
+    fn canvas_samples_an_ordered_filter_chain_and_original_subtree() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectStage, CanvasStageFormat,
+        };
+        const CHAIN_HLSL: &str = r#"
+            Texture2D<float4> source : register(t0);
+            Texture2D<float4> child : register(t1);
+            float4 vs_main(uint id : SV_VertexID) : SV_Position {
+                const float2 points[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(points[id], 0, 1);
+            }
+            float4 first() : SV_Target {
+                float4 base = source.Load(int3(0, 0, 0));
+                return float4(base.r * 1.5, 0, 0, base.a * 0.5);
+            }
+            float4 second() : SV_Target {
+                float4 filtered = source.Load(int3(0, 0, 0));
+                float4 original = child.Load(int3(0, 0, 0));
+                return float4(0, filtered.r * 0.5, original.r, 0.5);
+            }
+            float4 composite() : SV_Target {
+                float4 filtered = source.Load(int3(0, 0, 0));
+                return float4(filtered.g, 0, filtered.b, 1);
+            }
+        "#;
+        let stage = |dimension, format, entry: &'static str| CanvasEffectStage {
+            size: gpui::size(dimension, dimension),
+            format,
+            shader_label: entry.into(),
+            metal_source: None,
+            wgsl_source: None,
+            hlsl_source: Some(CHAIN_HLSL.into()),
+            vertex_entry: "vs_main".into(),
+            fragment_entry: entry.into(),
+            uniforms: Vec::new(),
+        };
+        let child = solid_quad(0., 0., 8., 8., gpui::red());
+        let bounds = child.bounds;
+        let id = CanvasCaptureId(1);
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        for (second, expected) in [("second", [191, 0, 255, 255]), ("missing", RED)] {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(child);
+            scene
+                .end_canvas_capture_with_chain(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages: vec![
+                            stage(4, CanvasStageFormat::Rgba16Float, "first"),
+                            stage(2, CanvasStageFormat::Rgba8Unorm, second),
+                        ],
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Direct3D Canvas chain".into(),
+                            metal_source: None,
+                            wgsl_source: None,
+                            hlsl_source: Some(CHAIN_HLSL.into()),
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "composite".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(16, 8))?;
+            assert_eq!(image.get_pixel(4, 4).0, expected);
+            assert_eq!(image.get_pixel(10, 4).0, BLACK);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn canvas_samples_a_generated_capture_level() -> Result<()> {
         use gpui::{CanvasCaptureId, CanvasCaptureSampling, CanvasEffectId, CanvasEffectPass};
 

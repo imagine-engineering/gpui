@@ -503,9 +503,9 @@ impl D3D11Renderer {
             .context("missing render target view")?;
         let captures = scene.canvas_captures();
         if captures.len() > self.canvas_capabilities().max_active_captures
-            || !captures.iter().any(|capture| {
-                capture.stages.is_empty() && capture.effect_pass.hlsl_source.is_some()
-            })
+            || !captures
+                .iter()
+                .any(|capture| capture.effect_pass.hlsl_source.is_some())
         {
             self.canvas.release_target();
         } else {
@@ -540,10 +540,14 @@ impl D3D11Renderer {
         } else {
             CanvasCaptureSampling::Base
         };
-        let capture_target = canvas
-            .target(&devices.device, self.width, self.height, sampling)?
-            .render
-            .clone();
+        let stages: Vec<_> = scene
+            .canvas_captures()
+            .iter()
+            .flat_map(|capture| &capture.stages)
+            .collect();
+        let capture_target =
+            canvas.prepare_targets(&devices.device, self.width, self.height, sampling, &stages)?;
+        let mut stage_offset = 0;
         let mut cursor = 0;
         let mut clear_color = Some(clear_color);
         for capture in scene.canvas_captures() {
@@ -555,7 +559,7 @@ impl D3D11Renderer {
 
             let child = scene.build_subscene(range.clone());
             let pass = &capture.effect_pass;
-            if !capture.stages.is_empty() || pass.hlsl_source.is_none() {
+            if pass.hlsl_source.is_none() {
                 self.render_primitives(&child, target, None)?;
             } else {
                 if pass.transparent_overlay {
@@ -566,8 +570,8 @@ impl D3D11Renderer {
                     &devices,
                     target,
                     self.globals.sampler.as_ref(),
-                    pass,
-                    capture.sampling,
+                    capture,
+                    stage_offset,
                 );
                 if result
                     .with_context(|| format!("compositing Canvas shader {}", pass.shader_label))
@@ -579,6 +583,7 @@ impl D3D11Renderer {
                 }
             }
             cursor = range.end;
+            stage_offset += capture.stages.len();
         }
 
         if cursor < scene.paint_operation_count() {

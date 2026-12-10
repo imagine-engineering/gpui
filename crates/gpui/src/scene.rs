@@ -196,8 +196,8 @@ impl CanvasStageFormat {
 /// Stage zero samples the capture as its first input. Later stages and the
 /// composite sample the preceding output as their first input. The live
 /// capture is also available as the second input throughout the chain.
-/// Metal binds the inputs at texture indices 0 and 1. The sampler and
-/// uniforms use the ordinary Canvas ABI.
+/// Metal and Direct3D 11 bind the inputs at texture indices 0 and 1. WGPU binds them at
+/// group 0 bindings 1 and 3. The sampler and uniforms use the existing Canvas ABI.
 /// Intermediate outputs are written without blending. The composite uses
 /// the premultiplied source-over ABI of [`CanvasEffectPass`].
 #[derive(Clone, Debug)]
