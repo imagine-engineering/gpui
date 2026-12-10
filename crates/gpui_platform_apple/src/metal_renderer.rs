@@ -2,9 +2,9 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, CanvasCaptureRange, CanvasEffectPass, CanvasFrameDiagnostics,
-    ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene,
-    Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, CanvasCapabilities, CanvasCaptureRange, CanvasEffectPass,
+    CanvasFrameDiagnostics, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
+    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -170,6 +170,21 @@ impl CanvasMetalState {
         width: usize,
         height: usize,
     ) -> Result<()> {
+        let limits = CanvasCapabilities::metal_default();
+        let max_dimension = limits.max_capture_dimension as usize;
+        anyhow::ensure!(
+            count <= limits.max_active_captures
+                && (1..=max_dimension).contains(&width)
+                && (1..=max_dimension).contains(&height),
+            "Canvas capture targets exceed the Metal extent or count limit ({count} × {width}×{height})"
+        );
+        // Each capture currently uses a full-drawable BGRA8 texture. Budget the
+        // actual allocations before encoding, including simultaneous captures.
+        let bytes = count * width * height * 4;
+        anyhow::ensure!(
+            bytes <= limits.max_capture_bytes,
+            "Canvas capture targets exceed the Metal byte budget ({bytes} bytes)"
+        );
         let needs_rebuild = self.capture_targets.len() != count
             || self
                 .capture_targets
@@ -186,19 +201,16 @@ impl CanvasMetalState {
             desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
             desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
             desc.setStorageMode(MTLStorageMode::Private);
-            for _ in 0..count {
-                let tex = device
-                    .newTextureWithDescriptor(&desc)
-                    .context("allocating private Canvas subtree capture texture")?;
-                self.capture_targets.push(tex);
-            }
+            self.capture_targets = (0..count)
+                .map(|_| {
+                    device
+                        .newTextureWithDescriptor(&desc)
+                        .context("allocating private Canvas subtree capture texture")
+                })
+                .collect::<Result<Vec<_>>>()?;
         }
         self.diagnostics.live_targets = self.capture_targets.len();
-        self.diagnostics.capture_alloc_bytes = self
-            .capture_targets
-            .iter()
-            .map(|t| t.width() * t.height() * 4)
-            .sum();
+        self.diagnostics.capture_alloc_bytes = bytes;
         Ok(())
     }
 
@@ -661,10 +673,21 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        if !scene.canvas_captures().is_empty() {
-            return self.render_frame_with_canvas_captures(scene, texture, viewport_size);
-        }
+        let canvas_error = if scene.canvas_captures().is_empty() {
+            None
+        } else {
+            match self.render_frame_with_canvas_captures(scene, texture, viewport_size) {
+                Ok(commands) => return Ok(commands),
+                Err(error) => Some(error),
+            }
+        };
         self.canvas_state.release_targets();
+        if let Some(error) = canvas_error {
+            self.canvas_state
+                .diagnostics
+                .errors
+                .push(format!("{error:#}"));
+        }
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
@@ -2555,6 +2578,22 @@ mod tests {
         assert_eq!(after.active_captures, 0);
         assert_eq!(after.live_targets, 0);
         assert_eq!(after.capture_alloc_bytes, 0);
+
+        // The actual offscreen texture covers the drawable, even for a small child.
+        let wide_viewport = size(DevicePixels(4097), DevicePixels(64));
+        let wide = renderer.render_scene_to_image(&scene, wide_viewport)?;
+        assert_eq!(wide.get_pixel(32, 32).0, [255, 0, 0, 255]);
+        let diagnostics = renderer.canvas_diagnostics();
+        assert_eq!(diagnostics.live_targets, 0);
+        assert_eq!(diagnostics.capture_alloc_bytes, 0);
+        assert_eq!(diagnostics.errors.len(), 1);
+
+        let error = renderer
+            .canvas_state
+            .ensure_targets(&renderer.device, 5, 2048, 2048)
+            .expect_err("five individually valid targets exceed the aggregate byte budget");
+        assert!(error.to_string().contains("Metal byte budget"));
+        assert!(renderer.canvas_state.capture_targets.is_empty());
         Ok(())
     }
 
