@@ -257,15 +257,26 @@ impl Scene {
         scale_factor: f32,
         effect_pass: CanvasEffectPass,
     ) -> Result<(), &'static str> {
+        self.register_canvas_capture(CanvasCaptureRange {
+            id,
+            bounds,
+            content_mask,
+            scale_factor,
+            operation_range: start_op..self.paint_operations.len(),
+            effect_pass,
+        })
+    }
+
+    fn register_canvas_capture(&mut self, capture: CanvasCaptureRange) -> Result<(), &'static str> {
         let caps = CanvasCapabilities::metal_default();
         if self.canvas_captures.len() >= caps.max_active_captures {
             return Err("exceeded maximum active canvas captures per frame");
         }
-        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+        if !capture.scale_factor.is_finite() || capture.scale_factor <= 0.0 {
             return Err("invalid canvas capture scale factor");
         }
-        let w = bounds.size.width.0;
-        let h = bounds.size.height.0;
+        let w = capture.bounds.size.width.0;
+        let h = capture.bounds.size.height.0;
         if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
             return Err("empty or non-finite canvas capture bounds");
         }
@@ -278,23 +289,28 @@ impl Scene {
         if bytes > caps.max_capture_bytes as u64 {
             return Err("canvas capture allocation exceeds backend byte budget");
         }
-        let end_op = self.paint_operations.len();
-        if start_op > end_op {
-            return Err("invalid canvas capture operation range");
+        let range = &capture.operation_range;
+        let operations = self
+            .paint_operations
+            .get(range.clone())
+            .ok_or("invalid canvas capture operation range")?;
+        if operations
+            .iter()
+            .any(|op| matches!(op, PaintOperation::Primitive(Primitive::NativeView(_))))
+        {
+            return Err("native platform views cannot be captured by Canvas");
         }
         for existing in &self.canvas_captures {
-            if start_op < existing.operation_range.end && existing.operation_range.start < end_op {
+            if capture.id == existing.id {
+                return Err("duplicate canvas capture ID");
+            }
+            if range.start < existing.operation_range.end
+                && existing.operation_range.start < range.end
+            {
                 return Err("nested or overlapping canvas captures are unsupported");
             }
         }
-        self.canvas_captures.push(CanvasCaptureRange {
-            id,
-            bounds,
-            content_mask,
-            scale_factor,
-            operation_range: start_op..end_op,
-            effect_pass,
-        });
+        self.canvas_captures.push(capture);
         Ok(())
     }
 
@@ -306,8 +322,17 @@ impl Scene {
     /// Replays a slice of `paint_operations` into a standalone finished [`Scene`].
     pub fn build_subscene(&self, op_range: Range<usize>) -> Scene {
         let mut sub = Scene::default();
-        if op_range.start < op_range.end && op_range.end <= self.paint_operations.len() {
-            sub.replay(op_range, self);
+        if let Some(operations) = self.paint_operations.get(op_range) {
+            for operation in operations {
+                // A capture boundary can split an enclosing paint layer.
+                if matches!(operation, PaintOperation::EndLayer) && sub.layer_stack.is_empty() {
+                    continue;
+                }
+                sub.replay_operation(operation, self);
+            }
+            while !sub.layer_stack.is_empty() {
+                sub.pop_layer();
+            }
             sub.finish();
         }
         sub
@@ -516,22 +541,35 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
-        for operation in &prev_scene.paint_operations[range] {
-            match operation {
-                PaintOperation::Primitive(primitive) => {
-                    // Animation ids index the scene they were inserted into.
-                    if let Primitive::MonochromeSprite(sprite) = primitive
-                        && let Some(animation) =
-                            prev_scene.animations.get(sprite.animation.0 as usize)
-                    {
-                        self.insert_animated_sprite(*sprite, *animation);
-                    } else {
-                        self.insert_primitive(primitive.clone());
-                    }
-                }
-                PaintOperation::StartLayer => self.push_layer(),
-                PaintOperation::EndLayer => self.pop_layer(),
+        let start = self.paint_operations.len();
+        for operation in &prev_scene.paint_operations[range.clone()] {
+            self.replay_operation(operation, prev_scene);
+        }
+        for capture in &prev_scene.canvas_captures {
+            let capture_range = &capture.operation_range;
+            if range.start <= capture_range.start && capture_range.end <= range.end {
+                let mut capture = capture.clone();
+                capture.operation_range = (start + (capture_range.start - range.start))
+                    ..(start + (capture_range.end - range.start));
+                let _ = self.register_canvas_capture(capture);
             }
+        }
+    }
+
+    fn replay_operation(&mut self, operation: &PaintOperation, prev_scene: &Scene) {
+        match operation {
+            PaintOperation::Primitive(primitive) => {
+                // Animation ids index the scene they were inserted into.
+                if let Primitive::MonochromeSprite(sprite) = primitive
+                    && let Some(animation) = prev_scene.animations.get(sprite.animation.0 as usize)
+                {
+                    self.insert_animated_sprite(*sprite, *animation);
+                } else {
+                    self.insert_primitive(primitive.clone());
+                }
+            }
+            PaintOperation::StartLayer => self.push_layer(),
+            PaintOperation::EndLayer => self.pop_layer(),
         }
     }
 
@@ -1578,6 +1616,66 @@ mod tests {
     fn batch_labels(scene: &mut Scene) -> Vec<String> {
         scene.finish();
         scene.batches().map(|batch| batch.label()).collect()
+    }
+
+    #[test]
+    fn canvas_slices_keep_primitives_when_the_range_splits_a_layer() {
+        let mut scene = Scene::default();
+        scene.push_layer();
+        scene.insert_primitive(quad(0.));
+        let split = scene.len();
+        scene.insert_primitive(quad(20.));
+        scene.pop_layer();
+        scene.finish();
+
+        assert_eq!(scene.build_subscene(0..split).quads[0].bounds, square(0.));
+        assert_eq!(
+            scene.build_subscene(split..scene.len()).quads[0].bounds,
+            square(20.)
+        );
+    }
+
+    #[test]
+    fn replayed_canvas_capture_keeps_its_operation_range() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        let start = scene.begin_canvas_capture();
+        let bounds = square(20.);
+        let mask = ContentMask { bounds };
+        let id = CanvasCaptureId(1);
+        scene.insert_primitive(quad(20.));
+        scene
+            .end_canvas_capture(
+                start,
+                id,
+                bounds,
+                mask.clone(),
+                1.,
+                CanvasEffectPass {
+                    id: CanvasEffectId(1),
+                    capture_id: id,
+                    bounds,
+                    content_mask: mask,
+                    shader_label: "cached capture".into(),
+                    metal_source: None,
+                    wgsl_source: None,
+                    vertex_entry: "vs_main".into(),
+                    fragment_entry: "fs_main".into(),
+                    uniforms: Vec::new(),
+                    transparent_overlay: false,
+                },
+            )
+            .unwrap();
+        scene.finish();
+
+        let mut next = Scene::default();
+        next.replay(start..scene.len(), &scene);
+        assert_eq!(next.canvas_captures().len(), 1);
+        assert_eq!(next.canvas_captures()[0].operation_range, 0..1);
+        assert_eq!(next.canvas_captures()[0].id, id);
+        let subscene = next.build_subscene(0..1);
+        assert_eq!(subscene.quads[0].bounds, bounds);
+        assert!(subscene.canvas_captures().is_empty());
     }
 
     #[test]
