@@ -5390,7 +5390,25 @@ impl Window {
         &mut self,
         id: crate::CanvasCaptureId,
         bounds: Bounds<Pixels>,
+        effect_pass: crate::CanvasEffectPass,
+        paint_children: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, &'static str> {
+        self.paint_canvas_effect_with_sampling(
+            id,
+            bounds,
+            effect_pass,
+            crate::CanvasCaptureSampling::Base,
+            paint_children,
+        )
+    }
+
+    /// Paints a live Canvas effect with optional lower-resolution capture levels.
+    pub fn paint_canvas_effect_with_sampling<R>(
+        &mut self,
+        id: crate::CanvasCaptureId,
+        bounds: Bounds<Pixels>,
         mut effect_pass: crate::CanvasEffectPass,
+        sampling: crate::CanvasCaptureSampling,
         paint_children: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, &'static str> {
         self.invalidator.debug_assert_paint();
@@ -5404,13 +5422,14 @@ impl Window {
 
         let start_op = self.next_frame.scene.begin_canvas_capture();
         let result = paint_children(self);
-        self.next_frame.scene.end_canvas_capture(
+        self.next_frame.scene.end_canvas_capture_with_sampling(
             start_op,
             id,
             scaled_bounds,
             content_mask,
             scale_factor,
             effect_pass,
+            sampling,
         )?;
         Ok(result)
     }

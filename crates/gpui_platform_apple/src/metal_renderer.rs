@@ -2,9 +2,9 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, CanvasCapabilities, CanvasCaptureRange, CanvasEffectPass,
-    CanvasFrameDiagnostics, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, CanvasCapabilities, CanvasCaptureRange, CanvasCaptureSampling,
+    CanvasEffectPass, CanvasFrameDiagnostics, ContentMask, DevicePixels, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -22,17 +22,17 @@ use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::{
-    MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
-    MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
-    MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
-    MTLSamplerState, MTLScissorRect, MTLStorageMode, MTLStoreAction, MTLTexture,
-    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+    MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor,
+    MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
+    MTLCreateSystemDefaultDevice, MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice,
+    MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
+    MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLScissorRect, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
+use objc2_metal::{MTLOrigin, MTLRegion, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
@@ -141,6 +141,7 @@ impl CanvasMetalState {
         let sampler_desc = MTLSamplerDescriptor::new();
         sampler_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
         sampler_desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
+        sampler_desc.setMipFilter(MTLSamplerMipFilter::Linear);
         sampler_desc.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
         sampler_desc.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
         let sampler = device
@@ -166,11 +167,12 @@ impl CanvasMetalState {
     fn ensure_targets(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
-        count: usize,
+        sampling: &[CanvasCaptureSampling],
         width: usize,
         height: usize,
     ) -> Result<()> {
         let limits = CanvasCapabilities::metal_default();
+        let count = sampling.len();
         let max_dimension = limits.max_capture_dimension as usize;
         anyhow::ensure!(
             count <= limits.max_active_captures
@@ -180,7 +182,12 @@ impl CanvasMetalState {
         );
         // Each capture currently uses a full-drawable BGRA8 texture. Budget the
         // actual allocations before encoding, including simultaneous captures.
-        let bytes = count * width * height * 4;
+        let bytes = sampling
+            .iter()
+            .try_fold(0_usize, |total, sampling| {
+                total.checked_add(sampling.texture_bytes(width as u32, height as u32, 4)?)
+            })
+            .context("calculating Canvas Metal texel payload")?;
         anyhow::ensure!(
             bytes <= limits.max_capture_bytes,
             "Canvas capture targets exceed the Metal byte budget ({bytes} bytes)"
@@ -189,7 +196,13 @@ impl CanvasMetalState {
             || self
                 .capture_targets
                 .iter()
-                .any(|t| t.width() != width || t.height() != height);
+                .zip(sampling)
+                .any(|(t, sampling)| {
+                    t.width() != width
+                        || t.height() != height
+                        || t.mipmapLevelCount()
+                            != sampling.mip_levels(width as u32, height as u32) as usize
+                });
         if needs_rebuild {
             self.capture_targets.clear();
             let desc = MTLTextureDescriptor::new();
@@ -201,8 +214,15 @@ impl CanvasMetalState {
             desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
             desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
             desc.setStorageMode(MTLStorageMode::Private);
-            self.capture_targets = (0..count)
-                .map(|_| {
+            self.capture_targets = sampling
+                .iter()
+                .map(|sampling| {
+                    // SAFETY: The levels are bounded by the dimensions set above.
+                    unsafe {
+                        desc.setMipmapLevelCount(
+                            sampling.mip_levels(width as u32, height as u32) as usize
+                        );
+                    }
                     device
                         .newTextureWithDescriptor(&desc)
                         .context("allocating private Canvas subtree capture texture")
@@ -747,8 +767,9 @@ impl MetalRenderer {
         let tex_w = texture.width();
         let tex_h = texture.height();
         let device = self.device.clone();
+        let sampling: Vec<_> = captures.iter().map(|capture| capture.sampling).collect();
         self.canvas_state
-            .ensure_targets(&device, captures.len(), tex_w, tex_h)?;
+            .ensure_targets(&device, &sampling, tex_w, tex_h)?;
         self.canvas_state.diagnostics.active_captures = captures.len();
         self.canvas_state.diagnostics.readback_count = 0;
         self.canvas_state.diagnostics.errors.clear();
@@ -791,6 +812,13 @@ impl MetalRenderer {
                 &mut surface_textures,
             )?;
             encoder.endEncoding();
+            if capture_tex.mipmapLevelCount() > 1 {
+                let blit = command_buffer
+                    .blitCommandEncoder()
+                    .context("encoding Canvas mipmaps")?;
+                blit.generateMipmapsForTexture(&capture_tex);
+                blit.endEncoding();
+            }
         }
 
         // 2. Replay non-captured slices and custom effect passes in exact paint order.
@@ -2595,10 +2623,84 @@ mod tests {
 
         let error = renderer
             .canvas_state
-            .ensure_targets(&renderer.device, 5, 2048, 2048)
+            .ensure_targets(
+                &renderer.device,
+                &[CanvasCaptureSampling::Base; 5],
+                2048,
+                2048,
+            )
             .expect_err("five individually valid targets exceed the aggregate byte budget");
         assert!(error.to_string().contains("Metal byte budget"));
         assert!(renderer.canvas_state.capture_targets.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_mipmaps_are_generated_on_gpu_and_counted_in_the_capture_budget() -> Result<()> {
+        let source = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 vs_main(uint id [[vertex_id]]) {
+                const float2 positions[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(positions[id], 0, 1);
+            }
+            fragment float4 fs_main(texture2d<float> child [[texture(0)]], sampler linearSampler [[sampler(0)]]) {
+                return child.sample(linearSampler, float2(0.25), level(1.0));
+            }
+        "#;
+        let instance_buffer_pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(instance_buffer_pool)?;
+        let viewport = size(DevicePixels(4), DevicePixels(4));
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(4.), ScaledPixels(4.)),
+        };
+        let mut scene = Scene::default();
+        let start = scene.begin_canvas_capture();
+        for (x, color) in [(0., gpui::rgb(0xfe0000)), (1., gpui::rgb(0x0000fe))] {
+            scene.insert_primitive(gpui::Quad {
+                bounds: Bounds {
+                    origin: Point {
+                        x: ScaledPixels(x),
+                        y: ScaledPixels(0.),
+                    },
+                    size: size(ScaledPixels(1.), ScaledPixels(4.)),
+                },
+                content_mask: ContentMask { bounds },
+                background: color.into(),
+                ..Default::default()
+            });
+        }
+        scene
+            .end_canvas_capture_with_sampling(
+                start,
+                gpui::CanvasCaptureId(1),
+                bounds,
+                ContentMask { bounds },
+                1.,
+                CanvasEffectPass {
+                    id: gpui::CanvasEffectId(1),
+                    capture_id: gpui::CanvasCaptureId(1),
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    shader_label: "Canvas Metal mipmap test".into(),
+                    metal_source: Some(source.into()),
+                    wgsl_source: None,
+                    hlsl_source: None,
+                    vertex_entry: "vs_main".into(),
+                    fragment_entry: "fs_main".into(),
+                    uniforms: Vec::new(),
+                    transparent_overlay: false,
+                },
+                CanvasCaptureSampling::Mipmapped,
+            )
+            .unwrap();
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(image.get_pixel(0, 0).0, [127, 0, 127, 255]);
+        let diagnostics = renderer.canvas_diagnostics();
+        assert_eq!(diagnostics.capture_alloc_bytes, 84);
+        assert_eq!(diagnostics.readback_count, 0);
         Ok(())
     }
 

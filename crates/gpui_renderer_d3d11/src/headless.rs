@@ -423,6 +423,56 @@ mod tests {
     }
 
     #[test]
+    fn canvas_samples_a_generated_capture_level() -> Result<()> {
+        use gpui::{CanvasCaptureId, CanvasCaptureSampling, CanvasEffectId, CanvasEffectPass};
+
+        const MIP_HLSL: &str = r#"
+            Texture2D<float4> child : register(t0);
+            float4 vs_main(uint id : SV_VertexID) : SV_Position {
+                const float2 points[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(points[id], 0, 1);
+            }
+            float4 fs_main() : SV_Target {
+                return child.Load(int3(0, 0, 1));
+            }
+        "#;
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let bounds = solid_quad(0., 0., 4., 4., gpui::black()).bounds;
+        let mut scene = Scene::default();
+        let start = scene.begin_canvas_capture();
+        scene.insert_primitive(solid_quad(0., 0., 1., 4., gpui::rgb(0xfe0000).into()));
+        scene.insert_primitive(solid_quad(1., 0., 1., 4., gpui::rgb(0x0000fe).into()));
+        scene
+            .end_canvas_capture_with_sampling(
+                start,
+                CanvasCaptureId(1),
+                bounds,
+                ContentMask { bounds },
+                1.,
+                CanvasEffectPass {
+                    id: CanvasEffectId(1),
+                    capture_id: CanvasCaptureId(1),
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    shader_label: "Direct3D Canvas mipmap test".into(),
+                    metal_source: None,
+                    wgsl_source: None,
+                    hlsl_source: Some(MIP_HLSL.into()),
+                    vertex_entry: "vs_main".into(),
+                    fragment_entry: "fs_main".into(),
+                    uniforms: Vec::new(),
+                    transparent_overlay: false,
+                },
+                CanvasCaptureSampling::Mipmapped,
+            )
+            .map_err(anyhow::Error::msg)?;
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(4, 4))?;
+        assert_pixel(&image, 0, 0, [127, 0, 127, 255]);
+        Ok(())
+    }
+
+    #[test]
     fn headless_renderer_draws_quads_with_distinct_colors() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?;
         let mut scene = Scene::default();

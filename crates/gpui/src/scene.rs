@@ -187,6 +187,40 @@ pub struct CanvasCaptureRange {
     pub operation_range: Range<usize>,
     /// Effect pass that consumes the captured subtree texture.
     pub effect_pass: CanvasEffectPass,
+    /// Texture levels requested by the effect for sampling the captured child.
+    pub sampling: CanvasCaptureSampling,
+}
+
+/// Sampling levels for the texture containing a Canvas subtree.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CanvasCaptureSampling {
+    /// Capture only the original drawable resolution.
+    #[default]
+    Base,
+    /// Generate lower-resolution levels from the live premultiplied pixels.
+    Mipmapped,
+}
+
+impl CanvasCaptureSampling {
+    /// Number of texture levels, including the original extent.
+    pub fn mip_levels(self, width: u32, height: u32) -> u32 {
+        match self {
+            Self::Base => 1,
+            Self::Mipmapped => u32::BITS - width.max(height).max(1).leading_zeros(),
+        }
+    }
+
+    /// Byte size of the texel payload for these levels. Backends may add alignment overhead.
+    pub fn texture_bytes(self, width: u32, height: u32, bytes_per_pixel: u32) -> Option<usize> {
+        (0..self.mip_levels(width, height)).try_fold(0_usize, |total, level| {
+            let width = (width >> level).max(1) as usize;
+            let height = (height >> level).max(1) as usize;
+            let level_bytes = width
+                .checked_mul(height)?
+                .checked_mul(bytes_per_pixel as usize)?;
+            total.checked_add(level_bytes)
+        })
+    }
 }
 
 /// Per-frame GPU diagnostics recorded by the renderer for Canvas capture passes.
@@ -265,6 +299,29 @@ impl Scene {
         scale_factor: f32,
         effect_pass: CanvasEffectPass,
     ) -> Result<(), &'static str> {
+        self.end_canvas_capture_with_sampling(
+            start_op,
+            id,
+            bounds,
+            content_mask,
+            scale_factor,
+            effect_pass,
+            CanvasCaptureSampling::Base,
+        )
+    }
+
+    /// Finalizes a Canvas subtree capture with the given texture sampling levels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn end_canvas_capture_with_sampling(
+        &mut self,
+        start_op: usize,
+        id: CanvasCaptureId,
+        bounds: Bounds<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
+        scale_factor: f32,
+        effect_pass: CanvasEffectPass,
+        sampling: CanvasCaptureSampling,
+    ) -> Result<(), &'static str> {
         self.register_canvas_capture(CanvasCaptureRange {
             id,
             bounds,
@@ -272,6 +329,7 @@ impl Scene {
             scale_factor,
             operation_range: start_op..self.paint_operations.len(),
             effect_pass,
+            sampling,
         })
     }
 
@@ -296,8 +354,8 @@ impl Scene {
         if pw > caps.max_capture_dimension as u64 || ph > caps.max_capture_dimension as u64 {
             return Err("canvas capture dimensions exceed backend limit");
         }
-        let bytes = pw.saturating_mul(ph).saturating_mul(4);
-        if bytes > caps.max_capture_bytes as u64 {
+        let bytes = capture.sampling.texture_bytes(pw as u32, ph as u32, 4);
+        if !bytes.is_some_and(|bytes| bytes <= caps.max_capture_bytes) {
             return Err("canvas capture allocation exceeds backend byte budget");
         }
         let range = &capture.operation_range;

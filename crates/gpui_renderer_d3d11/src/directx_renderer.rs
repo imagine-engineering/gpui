@@ -9,9 +9,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, CanvasCaptureSampling, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface,
+    PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch,
+    Quad, Scene, Shadow, Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth,
+    quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -531,8 +532,16 @@ impl D3D11Renderer {
         canvas: &mut CanvasDirectXState,
     ) -> Result<()> {
         let devices = self.devices.clone().context("missing DirectX devices")?;
+        let sampling = if scene.canvas_captures().iter().any(|capture| {
+            capture.sampling == CanvasCaptureSampling::Mipmapped
+                && capture.effect_pass.hlsl_source.is_some()
+        }) {
+            CanvasCaptureSampling::Mipmapped
+        } else {
+            CanvasCaptureSampling::Base
+        };
         let capture_target = canvas
-            .target(&devices.device, self.width, self.height)?
+            .target(&devices.device, self.width, self.height, sampling)?
             .render
             .clone();
         let mut cursor = 0;
@@ -553,8 +562,13 @@ impl D3D11Renderer {
                     self.render_primitives(&child, target, None)?;
                 }
                 self.render_primitives(&child, &capture_target, Some([0.; 4]))?;
-                let result =
-                    canvas.composite(&devices, target, self.globals.sampler.as_ref(), pass);
+                let result = canvas.composite(
+                    &devices,
+                    target,
+                    self.globals.sampler.as_ref(),
+                    pass,
+                    capture.sampling,
+                );
                 if result
                     .with_context(|| format!("compositing Canvas shader {}", pass.shader_label))
                     .log_err()

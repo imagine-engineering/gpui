@@ -1,6 +1,9 @@
 use super::WgpuRendererCore;
 use anyhow::Result;
-use gpui::{CanvasCapabilities, CanvasEffectPass, DevicePixels, Scene, SharedString, Size};
+use gpui::{
+    CanvasCapabilities, CanvasCaptureSampling, CanvasEffectPass, DevicePixels, Scene, SharedString,
+    Size,
+};
 use gpui_util::collections::FxHashMap;
 use std::sync::Arc;
 use wgpu::util::DeviceExt as _;
@@ -11,7 +14,15 @@ pub(super) struct CanvasEffects {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     pipelines: FxHashMap<(SharedString, SharedString, SharedString), Option<wgpu::RenderPipeline>>,
-    target: Option<(wgpu::Texture, wgpu::TextureView)>,
+    target: Option<CaptureTexture>,
+    mip_pipeline: Option<wgpu::RenderPipeline>,
+}
+
+#[derive(Clone)]
+struct CaptureTexture {
+    texture: wgpu::Texture,
+    levels: Vec<wgpu::TextureView>,
+    sample_view: wgpu::TextureView,
 }
 
 impl CanvasEffects {
@@ -52,6 +63,7 @@ impl CanvasEffects {
             label: Some("Canvas linear sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         Self {
@@ -59,6 +71,7 @@ impl CanvasEffects {
             sampler,
             pipelines: FxHashMap::default(),
             target: None,
+            mip_pipeline: None,
         }
     }
 
@@ -129,18 +142,20 @@ impl CanvasEffects {
         pipeline
     }
 
-    fn capture_view(
+    fn capture_texture(
         &mut self,
         device: &wgpu::Device,
         width: u32,
         height: u32,
         format: wgpu::TextureFormat,
-    ) -> wgpu::TextureView {
-        if let Some((texture, view)) = &self.target
-            && texture.width() == width
-            && texture.height() == height
+        mip_levels: u32,
+    ) -> CaptureTexture {
+        if let Some(capture) = &self.target
+            && capture.texture.width() == width
+            && capture.texture.height() == height
+            && capture.texture.mip_level_count() == mip_levels
         {
-            return view.clone();
+            return capture.clone();
         }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Canvas subtree target"),
@@ -149,7 +164,7 @@ impl CanvasEffects {
                 height,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: mip_levels,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
@@ -157,9 +172,120 @@ impl CanvasEffects {
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.target = Some((texture, view.clone()));
-        view
+        let capture = CaptureTexture {
+            levels: (0..mip_levels)
+                .map(|level| {
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        base_mip_level: level,
+                        mip_level_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+            sample_view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            texture,
+        };
+        self.target = Some(capture.clone());
+        capture
+    }
+
+    fn mip_pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        self.mip_pipeline
+            .get_or_insert_with(|| {
+                let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("Canvas mipmap shader"),
+                    source: wgpu::ShaderSource::Wgsl(MIP_SHADER.into()),
+                });
+                device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("Canvas mipmap pipeline"),
+                    layout: None,
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: Default::default(),
+                    },
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: None,
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: Default::default(),
+                    depth_stencil: None,
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: None,
+                })
+            })
+            .clone()
+    }
+}
+
+const MIP_SHADER: &str = r#"
+    @group(0) @binding(0) var previous: texture_2d<f32>;
+    @group(0) @binding(1) var linear_sampler: sampler;
+    struct VertexOut {
+        @builtin(position) position: vec4f,
+        @location(0) uv: vec2f,
+    }
+    @vertex fn vs_main(@builtin(vertex_index) index: u32) -> VertexOut {
+        let positions = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+        let p = positions[index];
+        return VertexOut(vec4f(p, 0, 1), vec2f(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5));
+    }
+    @fragment fn fs_main(in: VertexOut) -> @location(0) vec4f {
+        return textureSampleLevel(previous, linear_sampler, in.uv, 0.0);
+    }
+"#;
+
+fn encode_mipmaps(
+    device: &wgpu::Device,
+    encoder: &mut wgpu::CommandEncoder,
+    pipeline: &wgpu::RenderPipeline,
+    sampler: &wgpu::Sampler,
+    capture: &CaptureTexture,
+) {
+    let layout = pipeline.get_bind_group_layout(0);
+    for levels in capture.levels.windows(2) {
+        let binding = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Canvas mipmap inputs"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&levels[0]),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Canvas mipmap level"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &levels[1],
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        render.set_pipeline(pipeline);
+        render.set_bind_group(0, &binding, &[]);
+        render.draw(0..3, 0..1);
     }
 }
 
@@ -174,9 +300,19 @@ impl WgpuRendererCore {
         let (width, height) = (size.width.0 as u32, size.height.0 as u32);
         let limits = CanvasCapabilities::wgpu_default();
         let format = self.target_format;
+        let sampling = if scene
+            .canvas_captures()
+            .iter()
+            .any(|capture| capture.sampling == CanvasCaptureSampling::Mipmapped)
+        {
+            CanvasCaptureSampling::Mipmapped
+        } else {
+            CanvasCaptureSampling::Base
+        };
+        let mip_levels = sampling.mip_levels(width, height);
         let target_bytes = format
             .block_copy_size(None)
-            .map(|bytes_per_pixel| width as usize * height as usize * bytes_per_pixel as usize);
+            .and_then(|bytes_per_pixel| sampling.texture_bytes(width, height, bytes_per_pixel));
         if width > limits.max_capture_dimension
             || height > limits.max_capture_dimension
             || !target_bytes.is_some_and(|bytes| bytes <= limits.max_capture_bytes)
@@ -200,7 +336,9 @@ impl WgpuRendererCore {
             effects.release_target();
             return Ok(false);
         }
-        let capture_view = effects.capture_view(&device, width, height, format);
+        let captures = effects.capture_texture(&device, width, height, format, mip_levels);
+        let base_view = &captures.levels[0];
+        let mip_pipeline = (mip_levels > 1).then(|| effects.mip_pipeline(&device, format));
         let layout = effects.layout.clone();
         let sampler = effects.sampler.clone();
         let mut cursor = 0;
@@ -239,7 +377,7 @@ impl WgpuRendererCore {
             )?;
             self.record_frame(
                 &scene.build_subscene(start..end),
-                &capture_view,
+                base_view,
                 size,
                 wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                 None,
@@ -248,6 +386,17 @@ impl WgpuRendererCore {
             let mut uniforms = capture.effect_pass.uniforms.clone();
             uniforms.resize(uniforms.len().max(64).next_multiple_of(16), 0);
             let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Canvas effect encoder"),
+            });
+            let sampled = if capture.sampling == CanvasCaptureSampling::Mipmapped
+                && let Some(mip_pipeline) = &mip_pipeline
+            {
+                encode_mipmaps(&device, &mut encoder, mip_pipeline, &sampler, &captures);
+                &captures.sample_view
+            } else {
+                base_view
+            };
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Canvas effect uniforms"),
                 contents: &uniforms,
@@ -263,16 +412,13 @@ impl WgpuRendererCore {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&capture_view),
+                        resource: wgpu::BindingResource::TextureView(sampled),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&sampler),
                     },
                 ],
-            });
-            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Canvas effect encoder"),
             });
             {
                 let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -340,6 +486,61 @@ mod tests {
             return textureSample(content, linear_sampler, in.uv).bgra;
         }
     "#;
+
+    #[test]
+    fn canvas_wgpu_samples_a_generated_capture_level() -> Result<()> {
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = size(DevicePixels(4), DevicePixels(4));
+        let bounds = Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            size(ScaledPixels(4.), ScaledPixels(4.)),
+        );
+        let mut scene = Scene::default();
+        let start = scene.begin_canvas_capture();
+        for (x, color) in [(0., rgb(0xfe0000)), (1., rgb(0x0000fe))] {
+            scene.insert_primitive(Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels(x), ScaledPixels(0.)),
+                    size(ScaledPixels(1.), ScaledPixels(4.)),
+                ),
+                content_mask: ContentMask { bounds },
+                background: color.into(),
+                ..Default::default()
+            });
+        }
+        let source = SWAP_RED_BLUE.replace(
+            "textureSample(content, linear_sampler, in.uv).bgra",
+            "textureSampleLevel(content, linear_sampler, vec2f(0.25), 1.0)",
+        );
+        scene
+            .end_canvas_capture_with_sampling(
+                start,
+                CanvasCaptureId(1),
+                bounds,
+                ContentMask { bounds },
+                1.,
+                CanvasEffectPass {
+                    id: CanvasEffectId(1),
+                    capture_id: CanvasCaptureId(1),
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    shader_label: "Canvas WGPU mipmap test".into(),
+                    metal_source: None,
+                    wgsl_source: Some(source.into()),
+                    hlsl_source: None,
+                    vertex_entry: "vs_main".into(),
+                    fragment_entry: "fs_main".into(),
+                    uniforms: Vec::new(),
+                    transparent_overlay: false,
+                },
+                CanvasCaptureSampling::Mipmapped,
+            )
+            .unwrap();
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(image.get_pixel(0, 0).0, [127, 0, 127, 255]);
+        Ok(())
+    }
 
     #[test]
     fn canvas_wgpu_composes_a_live_subtree_and_keeps_shader_failure_readable() -> Result<()> {
