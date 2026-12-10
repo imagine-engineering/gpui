@@ -300,11 +300,9 @@ impl WgpuRendererCore {
         let (width, height) = (size.width.0 as u32, size.height.0 as u32);
         let limits = CanvasCapabilities::wgpu_default();
         let format = self.target_format;
-        let sampling = if scene
-            .canvas_captures()
-            .iter()
-            .any(|capture| capture.sampling == CanvasCaptureSampling::Mipmapped)
-        {
+        let sampling = if scene.canvas_captures().iter().any(|capture| {
+            capture.stages.is_empty() && capture.sampling == CanvasCaptureSampling::Mipmapped
+        }) {
             CanvasCaptureSampling::Mipmapped
         } else {
             CanvasCaptureSampling::Base
@@ -330,7 +328,13 @@ impl WgpuRendererCore {
         let pipelines: Vec<_> = scene
             .canvas_captures()
             .iter()
-            .map(|capture| effects.pipeline(&device, &capture.effect_pass, format))
+            .map(|capture| {
+                if capture.stages.is_empty() {
+                    effects.pipeline(&device, &capture.effect_pass, format)
+                } else {
+                    None
+                }
+            })
             .collect();
         if pipelines.iter().all(Option::is_none) {
             effects.release_target();

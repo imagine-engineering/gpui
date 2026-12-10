@@ -503,9 +503,9 @@ impl D3D11Renderer {
             .context("missing render target view")?;
         let captures = scene.canvas_captures();
         if captures.len() > self.canvas_capabilities().max_active_captures
-            || !captures
-                .iter()
-                .any(|capture| capture.effect_pass.hlsl_source.is_some())
+            || !captures.iter().any(|capture| {
+                capture.stages.is_empty() && capture.effect_pass.hlsl_source.is_some()
+            })
         {
             self.canvas.release_target();
         } else {
@@ -555,7 +555,7 @@ impl D3D11Renderer {
 
             let child = scene.build_subscene(range.clone());
             let pass = &capture.effect_pass;
-            if pass.hlsl_source.is_none() {
+            if !capture.stages.is_empty() || pass.hlsl_source.is_none() {
                 self.render_primitives(&child, target, None)?;
             } else {
                 if pass.transparent_overlay {

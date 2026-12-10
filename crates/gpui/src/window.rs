@@ -5407,8 +5407,31 @@ impl Window {
         &mut self,
         id: crate::CanvasCaptureId,
         bounds: Bounds<Pixels>,
-        mut effect_pass: crate::CanvasEffectPass,
+        effect_pass: crate::CanvasEffectPass,
         sampling: crate::CanvasCaptureSampling,
+        paint_children: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, &'static str> {
+        self.paint_canvas_effect_chain(
+            id,
+            bounds,
+            crate::CanvasEffectChain {
+                sampling,
+                stages: Vec::new(),
+                composite: effect_pass,
+            },
+            paint_children,
+        )
+    }
+
+    /// Paints the live child once and applies a bounded linear filter chain.
+    ///
+    /// Metal currently executes intermediate stages. Other renderers retain
+    /// ordinary child paint when a chain with intermediate stages is requested.
+    pub fn paint_canvas_effect_chain<R>(
+        &mut self,
+        id: crate::CanvasCaptureId,
+        bounds: Bounds<Pixels>,
+        mut chain: crate::CanvasEffectChain,
         paint_children: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, &'static str> {
         self.invalidator.debug_assert_paint();
@@ -5416,20 +5439,24 @@ impl Window {
         let scale_factor = self.scale_factor();
         let scaled_bounds = bounds.scale(scale_factor);
         let content_mask = self.snapped_content_mask();
-        effect_pass.capture_id = id;
-        effect_pass.bounds = scaled_bounds;
-        effect_pass.content_mask = content_mask.clone();
+        chain.composite.capture_id = id;
+        chain.composite.bounds = scaled_bounds;
+        chain.composite.content_mask = content_mask.clone();
 
         let start_op = self.next_frame.scene.begin_canvas_capture();
         let result = paint_children(self);
-        self.next_frame.scene.end_canvas_capture_with_sampling(
+        if !chain.stages.is_empty()
+            && self.canvas_capabilities().backend != crate::CanvasBackendKind::Metal
+        {
+            return Err("Canvas intermediate stages are unavailable on this renderer");
+        }
+        self.next_frame.scene.end_canvas_capture_with_chain(
             start_op,
             id,
             scaled_bounds,
             content_mask,
             scale_factor,
-            effect_pass,
-            sampling,
+            chain,
         )?;
         Ok(result)
     }

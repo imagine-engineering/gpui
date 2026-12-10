@@ -3,8 +3,9 @@ use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
     AtlasTextureId, Bounds, CanvasCapabilities, CanvasCaptureRange, CanvasCaptureSampling,
-    CanvasEffectPass, CanvasFrameDiagnostics, ContentMask, DevicePixels, PaintSurface, PaintedPath,
-    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    CanvasEffectPass, CanvasEffectStage, CanvasFrameDiagnostics, CanvasStageFormat, ContentMask,
+    DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth,
+    quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -133,6 +134,7 @@ struct CanvasMetalState {
     pipelines: HashMap<u64, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     capture_targets: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
+    stage_targets: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     diagnostics: CanvasFrameDiagnostics,
 }
 
@@ -151,12 +153,14 @@ impl CanvasMetalState {
             pipelines: HashMap::new(),
             sampler,
             capture_targets: Vec::new(),
+            stage_targets: Vec::new(),
             diagnostics: CanvasFrameDiagnostics::default(),
         })
     }
 
     fn release_targets(&mut self) {
         self.capture_targets.clear();
+        self.stage_targets.clear();
         self.diagnostics.active_captures = 0;
         self.diagnostics.live_targets = 0;
         self.diagnostics.capture_alloc_bytes = 0;
@@ -170,6 +174,7 @@ impl CanvasMetalState {
         sampling: &[CanvasCaptureSampling],
         width: usize,
         height: usize,
+        stage_bytes: usize,
     ) -> Result<()> {
         let limits = CanvasCapabilities::metal_default();
         let count = sampling.len();
@@ -184,7 +189,7 @@ impl CanvasMetalState {
         // actual allocations before encoding, including simultaneous captures.
         let bytes = sampling
             .iter()
-            .try_fold(0_usize, |total, sampling| {
+            .try_fold(stage_bytes, |total, sampling| {
                 total.checked_add(sampling.texture_bytes(width as u32, height as u32, 4)?)
             })
             .context("calculating Canvas Metal texel payload")?;
@@ -234,51 +239,98 @@ impl CanvasMetalState {
         Ok(())
     }
 
+    fn ensure_stage_targets(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        stages: &[&CanvasEffectStage],
+    ) -> Result<()> {
+        let formats = stages.iter().map(|stage| match stage.format {
+            CanvasStageFormat::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
+            CanvasStageFormat::Rgba16Float => MTLPixelFormat::RGBA16Float,
+        });
+        if self.stage_targets.len() != stages.len()
+            || self
+                .stage_targets
+                .iter()
+                .zip(stages.iter().zip(formats.clone()))
+                .any(|(target, (stage, format))| {
+                    target.width() != stage.size.width as usize
+                        || target.height() != stage.size.height as usize
+                        || target.pixelFormat() != format
+                })
+        {
+            self.stage_targets.clear();
+            let desc = MTLTextureDescriptor::new();
+            desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            desc.setStorageMode(MTLStorageMode::Private);
+            self.stage_targets = stages
+                .iter()
+                .zip(formats)
+                .map(|(stage, format)| {
+                    // SAFETY: Scene validation checked the complete stage extent.
+                    unsafe {
+                        desc.setWidth(stage.size.width as usize);
+                        desc.setHeight(stage.size.height as usize);
+                    }
+                    desc.setPixelFormat(format);
+                    device
+                        .newTextureWithDescriptor(&desc)
+                        .context("allocating a Canvas intermediate stage texture")
+                })
+                .collect::<Result<Vec<_>>>()?;
+        }
+        self.diagnostics.live_targets += self.stage_targets.len();
+        Ok(())
+    }
+
     fn pipeline_for(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
-        pass: &CanvasEffectPass,
+        shader: CanvasMetalShader<'_>,
+        format: MTLPixelFormat,
+        blend: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
-        let source = pass
-            .metal_source
-            .as_ref()
-            .context("CanvasEffectPass missing Metal shader source")?;
+        let source = shader
+            .source
+            .context("Canvas pass missing Metal shader source")?;
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        pass.shader_label.hash(&mut hasher);
+        shader.label.hash(&mut hasher);
         source.hash(&mut hasher);
-        pass.vertex_entry.hash(&mut hasher);
-        pass.fragment_entry.hash(&mut hasher);
+        shader.vertex.hash(&mut hasher);
+        shader.fragment.hash(&mut hasher);
+        format.0.hash(&mut hasher);
+        blend.hash(&mut hasher);
         let key = hasher.finish();
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok(existing.clone());
         }
         let library = device
             .newLibraryWithSource_options_error(&NSString::from_str(source), None)
-            .with_context(|| format!("compiling Canvas Metal shader {}", pass.shader_label))?;
+            .with_context(|| format!("compiling Canvas Metal shader {}", shader.label))?;
         let vertex_fn = library
-            .newFunctionWithName(&NSString::from_str(&pass.vertex_entry))
+            .newFunctionWithName(&NSString::from_str(&shader.vertex))
             .with_context(|| {
                 format!(
                     "locating Canvas vertex entry {} in {}",
-                    pass.vertex_entry, pass.shader_label
+                    shader.vertex, shader.label
                 )
             })?;
         let fragment_fn = library
-            .newFunctionWithName(&NSString::from_str(&pass.fragment_entry))
+            .newFunctionWithName(&NSString::from_str(&shader.fragment))
             .with_context(|| {
                 format!(
                     "locating Canvas fragment entry {} in {}",
-                    pass.fragment_entry, pass.shader_label
+                    shader.fragment, shader.label
                 )
             })?;
         let desc = MTLRenderPipelineDescriptor::new();
-        desc.setLabel(Some(&NSString::from_str(&pass.shader_label)));
+        desc.setLabel(Some(&NSString::from_str(&shader.label)));
         desc.setVertexFunction(Some(vertex_fn.as_ref()));
         desc.setFragmentFunction(Some(fragment_fn.as_ref()));
         // SAFETY: Color attachment 0 always exists on a newly allocated descriptor.
         let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
-        att.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        att.setBlendingEnabled(true);
+        att.setPixelFormat(format);
+        att.setBlendingEnabled(blend);
         att.setRgbBlendOperation(MTLBlendOperation::Add);
         att.setAlphaBlendOperation(MTLBlendOperation::Add);
         att.setSourceRGBBlendFactor(MTLBlendFactor::One);
@@ -287,9 +339,105 @@ impl CanvasMetalState {
         att.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
         let pipeline = device
             .newRenderPipelineStateWithDescriptor_error(&desc)
-            .with_context(|| format!("creating Canvas Metal pipeline {}", pass.shader_label))?;
+            .with_context(|| format!("creating Canvas Metal pipeline {}", shader.label))?;
         self.pipelines.insert(key, pipeline.clone());
         Ok(pipeline)
+    }
+}
+
+struct CanvasMetalShader<'a> {
+    label: &'a str,
+    source: Option<&'a str>,
+    vertex: &'a str,
+    fragment: &'a str,
+}
+
+impl<'a> From<&'a CanvasEffectPass> for CanvasMetalShader<'a> {
+    fn from(pass: &'a CanvasEffectPass) -> Self {
+        Self {
+            label: &pass.shader_label,
+            source: pass.metal_source.as_ref().map(|source| source.as_ref()),
+            vertex: &pass.vertex_entry,
+            fragment: &pass.fragment_entry,
+        }
+    }
+}
+
+impl<'a> From<&'a CanvasEffectStage> for CanvasMetalShader<'a> {
+    fn from(stage: &'a CanvasEffectStage) -> Self {
+        Self {
+            label: &stage.shader_label,
+            source: stage.metal_source.as_ref().map(|source| source.as_ref()),
+            vertex: &stage.vertex_entry,
+            fragment: &stage.fragment_entry,
+        }
+    }
+}
+
+struct CanvasMetalEncoder<'a> {
+    commands: &'a ProtocolObject<dyn MTLCommandBuffer>,
+    sampler: &'a ProtocolObject<dyn MTLSamplerState>,
+    capture: &'a ProtocolObject<dyn MTLTexture>,
+}
+
+impl CanvasMetalEncoder<'_> {
+    fn draw(
+        &self,
+        target: &ProtocolObject<dyn MTLTexture>,
+        input: &ProtocolObject<dyn MTLTexture>,
+        pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
+        uniforms: &[u8],
+        scissor: Option<MTLScissorRect>,
+    ) -> Result<()> {
+        let descriptor = MTLRenderPassDescriptor::new();
+        // SAFETY: Color attachment zero exists on a new render pass descriptor.
+        let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setTexture(Some(target));
+        attachment.setStoreAction(MTLStoreAction::Store);
+        if scissor.is_some() {
+            attachment.setLoadAction(MTLLoadAction::Load);
+        } else {
+            attachment.setLoadAction(MTLLoadAction::Clear);
+            attachment.setClearColor(MTLClearColor {
+                red: 0.,
+                green: 0.,
+                blue: 0.,
+                alpha: 0.,
+            });
+        }
+        let encoder = self
+            .commands
+            .renderCommandEncoderWithDescriptor(&descriptor)
+            .context("creating Canvas effect render pass")?;
+        encoder.setViewport(MTLViewport {
+            originX: 0.,
+            originY: 0.,
+            width: target.width() as f64,
+            height: target.height() as f64,
+            znear: 0.,
+            zfar: 1.,
+        });
+        if let Some(scissor) = scissor {
+            encoder.setScissorRect(scissor);
+        }
+        encoder.setRenderPipelineState(pipeline);
+        let uniforms = if uniforms.is_empty() {
+            &[0u8; 64][..]
+        } else {
+            uniforms
+        };
+        // SAFETY: Metal copies uniform bytes and retains bound resources for this command buffer.
+        unsafe {
+            encoder.setFragmentTexture_atIndex(Some(input), 0);
+            encoder.setFragmentTexture_atIndex(Some(self.capture), 1);
+            encoder.setFragmentSamplerState_atIndex(Some(self.sampler), 0);
+            let uniforms_ptr = ptr::NonNull::new_unchecked(uniforms.as_ptr() as *mut _);
+            encoder.setFragmentBytes_length_atIndex(uniforms_ptr, uniforms.len(), 0);
+            encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms.len(), 0);
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        encoder.endEncoding();
+        Ok(())
     }
 }
 
@@ -768,8 +916,19 @@ impl MetalRenderer {
         let tex_h = texture.height();
         let device = self.device.clone();
         let sampling: Vec<_> = captures.iter().map(|capture| capture.sampling).collect();
+        let stages: Vec<_> = captures
+            .iter()
+            .flat_map(|capture| &capture.stages)
+            .collect();
+        let stage_bytes = stages
+            .iter()
+            .try_fold(0_usize, |total, stage| {
+                total.checked_add(stage.texture_bytes()?)
+            })
+            .context("calculating Canvas stage texel payload")?;
         self.canvas_state
-            .ensure_targets(&device, &sampling, tex_w, tex_h)?;
+            .ensure_targets(&device, &sampling, tex_w, tex_h, stage_bytes)?;
+        self.canvas_state.ensure_stage_targets(&device, &stages)?;
         self.canvas_state.diagnostics.active_captures = captures.len();
         self.canvas_state.diagnostics.readback_count = 0;
         self.canvas_state.diagnostics.errors.clear();
@@ -875,6 +1034,7 @@ impl MetalRenderer {
             Ok(())
         };
 
+        let mut stages_used = 0;
         for (idx, capture) in captures.iter().enumerate() {
             if cursor < capture.operation_range.start || !cleared_main {
                 render_slice(
@@ -886,21 +1046,27 @@ impl MetalRenderer {
                 )?;
             }
 
-            // Custom effect pass sampling capture_targets[idx]
-            let pipeline = match self
-                .canvas_state
-                .pipeline_for(&device, &capture.effect_pass)
-            {
-                Ok(p) => Some(p),
-                Err(err) => {
-                    self.canvas_state
-                        .diagnostics
-                        .errors
-                        .push(format!("{err:#}"));
-                    None
+            let stage_end = stages_used + capture.stages.len();
+            let pipelines = (|| -> Result<_> {
+                let composite = self.canvas_state.pipeline_for(
+                    &device,
+                    (&capture.effect_pass).into(),
+                    texture.pixelFormat(),
+                    true,
+                )?;
+                let mut intermediates = Vec::with_capacity(capture.stages.len());
+                for (index, stage) in capture.stages.iter().enumerate() {
+                    let format = self.canvas_state.stage_targets[stages_used + index].pixelFormat();
+                    intermediates.push(self.canvas_state.pipeline_for(
+                        &device,
+                        stage.into(),
+                        format,
+                        false,
+                    )?);
                 }
-            };
-            if capture.effect_pass.transparent_overlay || pipeline.is_none() {
+                Ok((composite, intermediates))
+            })();
+            if capture.effect_pass.transparent_overlay || pipelines.is_err() {
                 render_slice(
                     self,
                     capture.operation_range.clone(),
@@ -909,71 +1075,55 @@ impl MetalRenderer {
                     &mut surface_textures,
                 )?;
             }
-            if let Some(pipeline) = pipeline {
-                let rpd = MTLRenderPassDescriptor::new();
-                // SAFETY: Color attachment 0 always exists on a newly allocated descriptor.
-                let color_att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
-                color_att.setTexture(Some(texture));
-                color_att.setLoadAction(MTLLoadAction::Load);
-                color_att.setStoreAction(MTLStoreAction::Store);
-                let encoder = command_buffer
-                    .renderCommandEncoderWithDescriptor(&rpd)
-                    .context("creating Canvas effect render pass")?;
-                encoder.setViewport(MTLViewport {
-                    originX: 0.0,
-                    originY: 0.0,
-                    width: tex_w as f64,
-                    height: tex_h as f64,
-                    znear: 0.0,
-                    zfar: 1.0,
-                });
-                let clipped = capture.bounds.intersect(&capture.content_mask.bounds);
-                let sx = clipped.origin.x.0.floor().max(0.0) as usize;
-                let sy = clipped.origin.y.0.floor().max(0.0) as usize;
-                let ex = (clipped.origin.x.0 + clipped.size.width.0)
-                    .ceil()
-                    .clamp(0.0, tex_w as f32) as usize;
-                let ey = (clipped.origin.y.0 + clipped.size.height.0)
-                    .ceil()
-                    .clamp(0.0, tex_h as f32) as usize;
-                if ex > sx && ey > sy {
-                    encoder.setScissorRect(MTLScissorRect {
-                        x: sx,
-                        y: sy,
-                        width: ex - sx,
-                        height: ey - sy,
-                    });
-                    encoder.setRenderPipelineState(&pipeline);
-                    let capture_tex = self.canvas_state.capture_targets[idx].clone();
-                    let sampler = self.canvas_state.sampler.clone();
-                    let uniforms: &[u8] = if capture.effect_pass.uniforms.is_empty() {
-                        &[0u8; 64]
-                    } else {
-                        &capture.effect_pass.uniforms
-                    };
-                    // SAFETY: Metal copies the uniform byte slice and retains texture/sampler for this pass.
-                    unsafe {
-                        encoder.setFragmentTexture_atIndex(Some(&*capture_tex), 0);
-                        encoder.setFragmentSamplerState_atIndex(Some(&*sampler), 0);
-                        encoder.setFragmentBytes_length_atIndex(
-                            ptr::NonNull::new_unchecked(uniforms.as_ptr() as *mut _),
-                            uniforms.len(),
-                            0,
-                        );
-                        encoder.setVertexBytes_length_atIndex(
-                            ptr::NonNull::new_unchecked(uniforms.as_ptr() as *mut _),
-                            uniforms.len(),
-                            0,
-                        );
-                        encoder.drawPrimitives_vertexStart_vertexCount(
-                            MTLPrimitiveType::Triangle,
-                            0,
-                            3,
-                        );
+            match pipelines {
+                Ok((composite, intermediates)) => {
+                    let clipped = capture.bounds.intersect(&capture.content_mask.bounds);
+                    let sx = clipped.origin.x.0.floor().max(0.0) as usize;
+                    let sy = clipped.origin.y.0.floor().max(0.0) as usize;
+                    let ex = (clipped.origin.x.0 + clipped.size.width.0)
+                        .ceil()
+                        .clamp(0.0, tex_w as f32) as usize;
+                    let ey = (clipped.origin.y.0 + clipped.size.height.0)
+                        .ceil()
+                        .clamp(0.0, tex_h as f32) as usize;
+                    if ex > sx && ey > sy {
+                        let original = &*self.canvas_state.capture_targets[idx];
+                        let encoder = CanvasMetalEncoder {
+                            commands: &command_buffer,
+                            sampler: &self.canvas_state.sampler,
+                            capture: original,
+                        };
+                        let mut source = original;
+                        for ((stage, pipeline), target) in capture
+                            .stages
+                            .iter()
+                            .zip(intermediates.iter())
+                            .zip(&self.canvas_state.stage_targets[stages_used..stage_end])
+                        {
+                            encoder.draw(target, source, pipeline, &stage.uniforms, None)?;
+                            source = target;
+                        }
+                        encoder.draw(
+                            texture,
+                            source,
+                            &composite,
+                            &capture.effect_pass.uniforms,
+                            Some(MTLScissorRect {
+                                x: sx,
+                                y: sy,
+                                width: ex - sx,
+                                height: ey - sy,
+                            }),
+                        )?;
                     }
                 }
-                encoder.endEncoding();
+                Err(error) => self
+                    .canvas_state
+                    .diagnostics
+                    .errors
+                    .push(format!("{error:#}")),
             }
+            stages_used = stage_end;
 
             cursor = capture.operation_range.end;
         }
@@ -2628,10 +2778,114 @@ mod tests {
                 &[CanvasCaptureSampling::Base; 5],
                 2048,
                 2048,
+                0,
             )
             .expect_err("five individually valid targets exceed the aggregate byte budget");
         assert!(error.to_string().contains("Metal byte budget"));
         assert!(renderer.canvas_state.capture_targets.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_stages_sample_the_previous_output_and_keep_the_original_capture() -> Result<()> {
+        let shader = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 vs_main(uint id [[vertex_id]]) {
+                const float2 positions[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(positions[id], 0, 1);
+            }
+            fragment float4 first(texture2d<float> child [[texture(0)]]) {
+                float4 base = child.read(uint2(0));
+                return float4(base.r * 1.5, 0.0, 0.0, base.a * 0.5);
+            }
+            fragment float4 second(texture2d<float> previous [[texture(0)]],
+                                   texture2d<float> child [[texture(1)]]) {
+                return float4(0.0, previous.read(uint2(0)).r * 0.5, child.read(uint2(0)).r, 0.5);
+            }
+            fragment float4 composite(texture2d<float> previous [[texture(0)]]) {
+                float4 filtered = previous.read(uint2(0));
+                return float4(filtered.g, 0.0, filtered.b, 1.0);
+            }
+        "#;
+        let stage = |dimension, format, entry: &'static str| CanvasEffectStage {
+            size: size(dimension, dimension),
+            format,
+            shader_label: entry.into(),
+            metal_source: Some(shader.into()),
+            wgsl_source: None,
+            hlsl_source: None,
+            vertex_entry: "vs_main".into(),
+            fragment_entry: entry.into(),
+            uniforms: Vec::new(),
+        };
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(8.), ScaledPixels(8.)),
+        };
+        let viewport = size(DevicePixels(16), DevicePixels(8));
+        let id = gpui::CanvasCaptureId(1);
+        let scene = |entry| {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: gpui::red().into(),
+                ..Default::default()
+            });
+            scene
+                .end_canvas_capture_with_chain(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    gpui::CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages: vec![
+                            stage(4, CanvasStageFormat::Rgba16Float, "first"),
+                            stage(2, CanvasStageFormat::Rgba8Unorm, entry),
+                        ],
+                        composite: CanvasEffectPass {
+                            id: gpui::CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "composite".into(),
+                            metal_source: Some(shader.into()),
+                            wgsl_source: None,
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "composite".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                )
+                .unwrap();
+            scene.finish();
+            scene
+        };
+
+        let pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(pool)?;
+        let image = renderer.render_scene_to_image(&scene("second"), viewport)?;
+        assert_eq!(image.get_pixel(4, 4).0, [191, 0, 255, 255]);
+        assert_eq!(image.get_pixel(10, 4).0, [0, 0, 0, 255]);
+        let diagnostics = renderer.canvas_diagnostics();
+        assert_eq!(diagnostics.live_targets, 3);
+        assert_eq!(
+            diagnostics.capture_alloc_bytes,
+            16 * 8 * 4 + 4 * 4 * 8 + 2 * 2 * 4
+        );
+        assert!(diagnostics.errors.is_empty());
+
+        let fallback = renderer.render_scene_to_image(&scene("missing"), viewport)?;
+        assert_eq!(fallback.get_pixel(4, 4).0, [255, 0, 0, 255]);
+        assert_eq!(renderer.canvas_diagnostics().errors.len(), 1);
+        renderer.render_scene_to_image(&Scene::default(), viewport)?;
+        assert_eq!(renderer.canvas_diagnostics().live_targets, 0);
         Ok(())
     }
 

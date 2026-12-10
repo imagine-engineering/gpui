@@ -172,6 +172,76 @@ pub struct CanvasEffectPass {
     pub transparent_overlay: bool,
 }
 
+/// Unblended texture format for an intermediate Canvas filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CanvasStageFormat {
+    /// Four normalized unsigned 8-bit channels.
+    Rgba8Unorm,
+    /// Four half-precision floating-point channels.
+    Rgba16Float,
+}
+
+impl CanvasStageFormat {
+    /// Returns the bytes in one texel, without row padding.
+    pub const fn bytes_per_pixel(self) -> usize {
+        match self {
+            Self::Rgba8Unorm => 4,
+            Self::Rgba16Float => 8,
+        }
+    }
+}
+
+/// A fullscreen shader stage in a linear Canvas filter chain.
+///
+/// Stage zero samples the capture as its first input. Later stages and the
+/// composite sample the preceding output as their first input. The live
+/// capture is also available as the second input throughout the chain.
+/// Metal binds the inputs at texture indices 0 and 1. The sampler and
+/// uniforms use the ordinary Canvas ABI.
+/// Intermediate outputs are written without blending. The composite uses
+/// the premultiplied source-over ABI of [`CanvasEffectPass`].
+#[derive(Clone, Debug)]
+pub struct CanvasEffectStage {
+    /// Output size in physical pixels.
+    pub size: Size<u32>,
+    /// Intermediate output format.
+    pub format: CanvasStageFormat,
+    /// Name used in diagnostics and the pipeline cache.
+    pub shader_label: SharedString,
+    /// Optional Metal shader.
+    pub metal_source: Option<SharedString>,
+    /// WGSL representation for renderers implementing this chain.
+    pub wgsl_source: Option<SharedString>,
+    /// HLSL representation for renderers implementing this chain.
+    pub hlsl_source: Option<SharedString>,
+    /// Fullscreen vertex shader entry point.
+    pub vertex_entry: SharedString,
+    /// Filter fragment shader entry point.
+    pub fragment_entry: SharedString,
+    /// Raw 16-byte-aligned shader arguments.
+    pub uniforms: Vec<u8>,
+}
+
+impl CanvasEffectStage {
+    /// Returns the texel payload size, excluding backend padding.
+    pub fn texture_bytes(&self) -> Option<usize> {
+        (self.size.width as usize)
+            .checked_mul(self.size.height as usize)?
+            .checked_mul(self.format.bytes_per_pixel())
+    }
+}
+
+/// A live subtree capture, zero or more linear filters, and a final composition pass.
+#[derive(Clone, Debug)]
+pub struct CanvasEffectChain {
+    /// Texture levels requested for the original subtree capture.
+    pub sampling: CanvasCaptureSampling,
+    /// Intermediate filters ordered from the capture to the composite.
+    pub stages: Vec<CanvasEffectStage>,
+    /// Final pass drawn into the normal window composition.
+    pub composite: CanvasEffectPass,
+}
+
 /// Recorded subtree operation range captured offscreen and composited through an effect pass.
 #[derive(Clone, Debug)]
 pub struct CanvasCaptureRange {
@@ -189,6 +259,8 @@ pub struct CanvasCaptureRange {
     pub effect_pass: CanvasEffectPass,
     /// Texture levels requested by the effect for sampling the captured child.
     pub sampling: CanvasCaptureSampling,
+    /// Ordered intermediate writes before the composite samples the final stage.
+    pub stages: Vec<CanvasEffectStage>,
 }
 
 /// Sampling levels for the texture containing a Canvas subtree.
@@ -322,14 +394,39 @@ impl Scene {
         effect_pass: CanvasEffectPass,
         sampling: CanvasCaptureSampling,
     ) -> Result<(), &'static str> {
+        self.end_canvas_capture_with_chain(
+            start_op,
+            id,
+            bounds,
+            content_mask,
+            scale_factor,
+            CanvasEffectChain {
+                sampling,
+                stages: Vec::new(),
+                composite: effect_pass,
+            },
+        )
+    }
+
+    /// Registers the capture and an ordered list of intermediate filters.
+    pub fn end_canvas_capture_with_chain(
+        &mut self,
+        start_op: usize,
+        id: CanvasCaptureId,
+        bounds: Bounds<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
+        scale_factor: f32,
+        chain: CanvasEffectChain,
+    ) -> Result<(), &'static str> {
         self.register_canvas_capture(CanvasCaptureRange {
             id,
             bounds,
             content_mask,
             scale_factor,
             operation_range: start_op..self.paint_operations.len(),
-            effect_pass,
-            sampling,
+            effect_pass: chain.composite,
+            sampling: chain.sampling,
+            stages: chain.stages,
         })
     }
 
@@ -354,7 +451,20 @@ impl Scene {
         if pw > caps.max_capture_dimension as u64 || ph > caps.max_capture_dimension as u64 {
             return Err("canvas capture dimensions exceed backend limit");
         }
-        let bytes = capture.sampling.texture_bytes(pw as u32, ph as u32, 4);
+        if capture.stages.len() > 4 {
+            return Err("Canvas effect chains support up to four intermediate stages");
+        }
+        let mut bytes = capture.sampling.texture_bytes(pw as u32, ph as u32, 4);
+        for stage in &capture.stages {
+            let extent = 1..=caps.max_capture_dimension;
+            if !extent.contains(&stage.size.width) || !extent.contains(&stage.size.height) {
+                return Err("invalid Canvas intermediate target dimensions");
+            }
+            if stage.uniforms.len() > 4096 {
+                return Err("canvas stage uniforms exceed 4096 bytes");
+            }
+            bytes = bytes.and_then(|total| total.checked_add(stage.texture_bytes()?));
+        }
         if !bytes.is_some_and(|bytes| bytes <= caps.max_capture_bytes) {
             return Err("canvas capture allocation exceeds backend byte budget");
         }
@@ -1746,6 +1856,67 @@ mod tests {
         let subscene = next.build_subscene(0..1);
         assert_eq!(subscene.quads[0].bounds, bounds);
         assert!(subscene.canvas_captures().is_empty());
+    }
+
+    #[test]
+    fn canvas_chains_reject_invalid_stages_and_keep_their_order_on_replay() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        let bounds = square(0.);
+        let mask = ContentMask { bounds };
+        let id = CanvasCaptureId(42);
+        let stage = CanvasEffectStage {
+            size: size(8, 8),
+            format: CanvasStageFormat::Rgba16Float,
+            shader_label: "stage".into(),
+            metal_source: None,
+            wgsl_source: None,
+            hlsl_source: None,
+            vertex_entry: "vs_main".into(),
+            fragment_entry: "fs_main".into(),
+            uniforms: vec![1; 16],
+        };
+        let mut chain = CanvasEffectChain {
+            sampling: CanvasCaptureSampling::Mipmapped,
+            stages: vec![stage.clone(); 5],
+            composite: CanvasEffectPass {
+                id: CanvasEffectId(1),
+                capture_id: id,
+                bounds,
+                content_mask: mask.clone(),
+                shader_label: "composite".into(),
+                metal_source: None,
+                wgsl_source: None,
+                hlsl_source: None,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "fs_main".into(),
+                uniforms: Vec::new(),
+                transparent_overlay: false,
+            },
+        };
+        assert_eq!(
+            scene.end_canvas_capture_with_chain(0, id, bounds, mask.clone(), 1., chain.clone()),
+            Err("Canvas effect chains support up to four intermediate stages")
+        );
+        chain.stages.truncate(2);
+        chain.stages[1].size = size(4096, 4096);
+        assert_eq!(
+            scene.end_canvas_capture_with_chain(0, id, bounds, mask.clone(), 1., chain.clone()),
+            Err("canvas capture allocation exceeds backend byte budget")
+        );
+        assert!(scene.canvas_captures().is_empty());
+        chain.stages[1].size = size(4, 4);
+        scene
+            .end_canvas_capture_with_chain(0, id, bounds, mask, 1., chain)
+            .unwrap();
+
+        let mut next = Scene::default();
+        next.replay(0..1, &scene);
+        let capture = &next.canvas_captures()[0];
+        assert_eq!(capture.sampling, CanvasCaptureSampling::Mipmapped);
+        assert_eq!(capture.stages[0].size, size(8, 8));
+        assert_eq!(capture.stages[1].size, size(4, 4));
+        assert_eq!(capture.stages[1].uniforms, vec![1; 16]);
     }
 
     #[test]
