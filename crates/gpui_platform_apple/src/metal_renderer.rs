@@ -835,16 +835,6 @@ impl MetalRenderer {
                 )?;
             }
 
-            if capture.effect_pass.transparent_overlay {
-                render_slice(
-                    self,
-                    capture.operation_range.clone(),
-                    &mut cleared_main,
-                    &mut writer,
-                    &mut surface_textures,
-                )?;
-            }
-
             // Custom effect pass sampling capture_targets[idx]
             let pipeline = match self
                 .canvas_state
@@ -859,6 +849,15 @@ impl MetalRenderer {
                     None
                 }
             };
+            if capture.effect_pass.transparent_overlay || pipeline.is_none() {
+                render_slice(
+                    self,
+                    capture.operation_range.clone(),
+                    &mut cleared_main,
+                    &mut writer,
+                    &mut surface_textures,
+                )?;
+            }
             if let Some(pipeline) = pipeline {
                 let rpd = MTLRenderPassDescriptor::new();
                 // SAFETY: Color attachment 0 always exists on a newly allocated descriptor.
@@ -923,15 +922,6 @@ impl MetalRenderer {
                     }
                 }
                 encoder.endEncoding();
-            } else {
-                // Safe passthrough fallback if shader compilation fails: paint uncaptured subtree.
-                render_slice(
-                    self,
-                    capture.operation_range.clone(),
-                    &mut cleared_main,
-                    &mut writer,
-                    &mut surface_textures,
-                )?;
             }
 
             cursor = capture.operation_range.end;
@@ -2577,48 +2567,55 @@ mod tests {
             origin: Point::default(),
             size: size(ScaledPixels(64.0), ScaledPixels(64.0)),
         };
-        let mut scene = Scene::default();
-        let start_op = scene.begin_canvas_capture();
-        scene.insert_primitive(gpui::Quad {
+        let translucent_quad = gpui::Quad {
             bounds,
             content_mask: ContentMask { bounds },
-            background: gpui::red().into(),
+            background: gpui::red().opacity(0.5).into(),
             ..Default::default()
-        });
-        scene
-            .end_canvas_capture(
-                start_op,
-                gpui::CanvasCaptureId(2),
-                bounds,
-                ContentMask { bounds },
-                1.0,
-                CanvasEffectPass {
-                    id: gpui::CanvasEffectId(2),
-                    capture_id: gpui::CanvasCaptureId(2),
-                    bounds,
-                    content_mask: ContentMask { bounds },
-                    shader_label: "broken-shader".into(),
-                    metal_source: Some("not valid metal syntax {{{".into()),
-                    wgsl_source: None,
-                    vertex_entry: "vs_main".into(),
-                    fragment_entry: "fs_main".into(),
-                    uniforms: vec![0u8; 64],
-                    transparent_overlay: false,
-                },
-            )
-            .expect("register capture");
-        scene.finish();
+        };
+        let mut baseline = Scene::default();
+        baseline.insert_primitive(translucent_quad);
+        baseline.finish();
+        let expected = *renderer
+            .render_scene_to_image(&baseline, viewport)?
+            .get_pixel(32, 32);
 
-        let image = renderer.render_scene_to_image(&scene, viewport)?;
-        let diag = renderer.canvas_diagnostics();
-        assert_eq!(diag.errors.len(), 1);
-        // Safe passthrough fallback still renders the original red subtree!
-        let px = image.get_pixel(32, 32).0;
-        assert!(
-            px[0] > 200 && px[2] < 40,
-            "Expected red fallback subtree pixel on shader error, got {:?}",
-            px
-        );
+        for transparent_overlay in [false, true] {
+            let mut scene = Scene::default();
+            let start_op = scene.begin_canvas_capture();
+            scene.insert_primitive(translucent_quad);
+            scene
+                .end_canvas_capture(
+                    start_op,
+                    gpui::CanvasCaptureId(2),
+                    bounds,
+                    ContentMask { bounds },
+                    1.0,
+                    CanvasEffectPass {
+                        id: gpui::CanvasEffectId(2),
+                        capture_id: gpui::CanvasCaptureId(2),
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        shader_label: "broken-shader".into(),
+                        metal_source: Some("not valid metal syntax {{{".into()),
+                        wgsl_source: None,
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "fs_main".into(),
+                        uniforms: vec![0u8; 64],
+                        transparent_overlay,
+                    },
+                )
+                .expect("register capture");
+            scene.finish();
+
+            let image = renderer.render_scene_to_image(&scene, viewport)?;
+            assert_eq!(renderer.canvas_diagnostics().errors.len(), 1);
+            assert_eq!(
+                *image.get_pixel(32, 32),
+                expected,
+                "overlay={transparent_overlay}"
+            );
+        }
         Ok(())
     }
 }
