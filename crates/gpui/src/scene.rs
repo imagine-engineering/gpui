@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, SharedString, Size,
+    TimedTransformation, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -48,6 +48,156 @@ struct Layer {
     has_native_view: bool,
 }
 
+/// Stable identifier for a Canvas subtree capture range within a frame.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CanvasCaptureId(pub u64);
+
+/// Stable identifier for a custom Canvas GPU effect pass.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CanvasEffectId(pub u64);
+
+/// Native GPU backend driving Canvas subtree capture and custom effect passes.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CanvasBackendKind {
+    /// Apple Metal renderer (macOS / iOS).
+    Metal,
+    /// Windows DirectX renderer.
+    DirectX,
+    /// Cross-platform WGPU renderer (Linux / portable).
+    Wgpu,
+    /// Backend does not support native Canvas subtree capture.
+    #[default]
+    Unsupported,
+}
+
+/// Runtime capabilities and resource limits advertised by the active GPUI renderer.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CanvasCapabilities {
+    /// Active native GPU backend kind.
+    pub backend: CanvasBackendKind,
+    /// Whether offscreen subtree capture is available on this backend.
+    pub supports_subtree_capture: bool,
+    /// Whether custom effect shader passes can sample captured subtrees.
+    pub supports_custom_effects: bool,
+    /// Maximum physical capture width/height in device pixels.
+    pub max_capture_dimension: u32,
+    /// Maximum total capture allocation budget in bytes.
+    pub max_capture_bytes: usize,
+    /// Maximum concurrent active captures in a single scene frame.
+    pub max_active_captures: usize,
+}
+
+impl CanvasCapabilities {
+    /// Default Metal capabilities on macOS Apple Silicon / Intel GPUs.
+    pub const fn metal_default() -> Self {
+        Self {
+            backend: CanvasBackendKind::Metal,
+            supports_subtree_capture: true,
+            supports_custom_effects: true,
+            max_capture_dimension: 4096,
+            max_capture_bytes: 64 * 1024 * 1024,
+            max_active_captures: 8,
+        }
+    }
+
+    /// Default DirectX capabilities (requires Windows host validation).
+    pub const fn directx_default() -> Self {
+        Self {
+            backend: CanvasBackendKind::DirectX,
+            supports_subtree_capture: false,
+            supports_custom_effects: false,
+            max_capture_dimension: 4096,
+            max_capture_bytes: 64 * 1024 * 1024,
+            max_active_captures: 8,
+        }
+    }
+
+    /// Default WGPU capabilities (requires Linux/portable host validation).
+    pub const fn wgpu_default() -> Self {
+        Self {
+            backend: CanvasBackendKind::Wgpu,
+            supports_subtree_capture: false,
+            supports_custom_effects: false,
+            max_capture_dimension: 4096,
+            max_capture_bytes: 64 * 1024 * 1024,
+            max_active_captures: 8,
+        }
+    }
+
+    /// Unsupported backend capabilities (e.g. WASM or headless dummy platform).
+    pub const fn unsupported() -> Self {
+        Self {
+            backend: CanvasBackendKind::Unsupported,
+            supports_subtree_capture: false,
+            supports_custom_effects: false,
+            max_capture_dimension: 0,
+            max_capture_bytes: 0,
+            max_active_captures: 0,
+        }
+    }
+}
+
+/// Custom GPU shader pass executed over a captured GPUI subtree texture.
+#[derive(Clone, Debug)]
+pub struct CanvasEffectPass {
+    /// Stable identifier for this effect pass instance.
+    pub id: CanvasEffectId,
+    /// Capture range whose offscreen texture is bound as `texture(0)`.
+    pub capture_id: CanvasCaptureId,
+    /// Destination bounds in scaled device pixels.
+    pub bounds: Bounds<ScaledPixels>,
+    /// Active content clip mask in scaled device pixels.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// Human-readable shader label for diagnostics and pipeline cache keys.
+    pub shader_label: SharedString,
+    /// Metal Shading Language source compiled on Apple backends.
+    pub metal_source: Option<SharedString>,
+    /// WGSL source compiled on WGPU backends.
+    pub wgsl_source: Option<SharedString>,
+    /// Vertex shader entry point name (e.g. `"vs_main"`).
+    pub vertex_entry: SharedString,
+    /// Fragment shader entry point name (e.g. `"fs_main"`).
+    pub fragment_entry: SharedString,
+    /// Raw std140/Metal C-aligned uniform bytes bound at `buffer(0)`.
+    pub uniforms: Vec<u8>,
+    /// When true, the captured base subtree remains visible beneath the effect pass.
+    pub transparent_overlay: bool,
+}
+
+/// Recorded subtree operation range captured offscreen and composited through an effect pass.
+#[derive(Clone, Debug)]
+pub struct CanvasCaptureRange {
+    /// Stable identifier for this capture region.
+    pub id: CanvasCaptureId,
+    /// Capture region bounds in scaled device pixels.
+    pub bounds: Bounds<ScaledPixels>,
+    /// Active content mask in scaled device pixels.
+    pub content_mask: ContentMask<ScaledPixels>,
+    /// Display scale factor active during capture.
+    pub scale_factor: f32,
+    /// Slice of `Scene::paint_operations` belonging to the captured subtree.
+    pub operation_range: Range<usize>,
+    /// Effect pass that consumes the captured subtree texture.
+    pub effect_pass: CanvasEffectPass,
+}
+
+/// Per-frame GPU diagnostics recorded by the renderer for Canvas capture passes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CanvasFrameDiagnostics {
+    /// Number of active Canvas captures rendered in the last frame.
+    pub active_captures: usize,
+    /// Number of live offscreen capture textures currently retained by the renderer.
+    pub live_targets: usize,
+    /// Total allocated bytes across retained capture textures.
+    pub capture_alloc_bytes: usize,
+    /// CPU-side GPU command encoding duration for Canvas passes in microseconds.
+    pub last_gpu_encode_us: u64,
+    /// Number of GPU readbacks issued during normal presentation (must remain 0).
+    pub readback_count: usize,
+    /// Non-fatal shader compilation or capture errors recorded during the frame.
+    pub errors: Vec<String>,
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -64,6 +214,7 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    pub canvas_captures: Vec<CanvasCaptureRange>,
     animations: Vec<SpriteAnimation>,
 }
 
@@ -83,7 +234,88 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.canvas_captures.clear();
         self.animations.clear();
+    }
+
+    /// Marks the start of a Canvas subtree capture in the current frame's paint operations.
+    pub fn begin_canvas_capture(&self) -> usize {
+        self.paint_operations.len()
+    }
+
+    /// Finalizes a Canvas subtree capture range and registers its custom effect pass.
+    ///
+    /// Rejects nested/overlapping captures, excessive concurrent capture counts, or
+    /// oversized capture dimensions cleanly with a typed error so the caller can fall
+    /// back to ordinary uncaptured painting without panicking.
+    pub fn end_canvas_capture(
+        &mut self,
+        start_op: usize,
+        id: CanvasCaptureId,
+        bounds: Bounds<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
+        scale_factor: f32,
+        effect_pass: CanvasEffectPass,
+    ) -> Result<(), &'static str> {
+        let caps = CanvasCapabilities::metal_default();
+        if self.canvas_captures.len() >= caps.max_active_captures {
+            return Err("exceeded maximum active canvas captures per frame");
+        }
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            return Err("invalid canvas capture scale factor");
+        }
+        let w = bounds.size.width.0;
+        let h = bounds.size.height.0;
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err("empty or non-finite canvas capture bounds");
+        }
+        let pw = w.ceil() as u64;
+        let ph = h.ceil() as u64;
+        if pw > caps.max_capture_dimension as u64 || ph > caps.max_capture_dimension as u64 {
+            return Err("canvas capture dimensions exceed backend limit");
+        }
+        let bytes = pw.saturating_mul(ph).saturating_mul(4);
+        if bytes > caps.max_capture_bytes as u64 {
+            return Err("canvas capture allocation exceeds backend byte budget");
+        }
+        let end_op = self.paint_operations.len();
+        if start_op > end_op {
+            return Err("invalid canvas capture operation range");
+        }
+        for existing in &self.canvas_captures {
+            if start_op < existing.operation_range.end && existing.operation_range.start < end_op {
+                return Err("nested or overlapping canvas captures are unsupported");
+            }
+        }
+        self.canvas_captures.push(CanvasCaptureRange {
+            id,
+            bounds,
+            content_mask,
+            scale_factor,
+            operation_range: start_op..end_op,
+            effect_pass,
+        });
+        Ok(())
+    }
+
+    /// Returns all recorded Canvas subtree capture ranges in paint order.
+    pub fn canvas_captures(&self) -> &[CanvasCaptureRange] {
+        &self.canvas_captures
+    }
+
+    /// Replays a slice of `paint_operations` into a standalone finished [`Scene`].
+    pub fn build_subscene(&self, op_range: Range<usize>) -> Scene {
+        let mut sub = Scene::default();
+        if op_range.start < op_range.end && op_range.end <= self.paint_operations.len() {
+            sub.replay(op_range, self);
+            sub.finish();
+        }
+        sub
+    }
+
+    /// Returns the total number of recorded paint operations in this scene.
+    pub fn paint_operation_count(&self) -> usize {
+        self.paint_operations.len()
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The

@@ -462,6 +462,11 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    /// Returns Canvas subtree-capture capabilities for the Windows DirectX backend.
+    pub fn canvas_capabilities(&self) -> gpui::CanvasCapabilities {
+        gpui::CanvasCapabilities::directx_default()
+    }
+
     /// Renders and presents a scene unless drawing is paused after device recovery.
     pub fn draw(
         &mut self,

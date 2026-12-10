@@ -63,6 +63,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLDevice",
     "MTLDrawable",
     "MTLLibrary",
+    "MTLSampler",
     "MTLPixelFormat",
     "MTLRenderCommandEncoder",
     "MTLRenderPass",

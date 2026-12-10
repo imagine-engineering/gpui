@@ -2,8 +2,9 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    AtlasTextureId, Bounds, CanvasCaptureRange, CanvasEffectPass, CanvasFrameDiagnostics,
+    ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene,
+    Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -26,8 +27,9 @@ use objc2_metal::{
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
     MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
     MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor, MTLSamplerMinMagFilter,
+    MTLSamplerState, MTLScissorRect, MTLStorageMode, MTLStoreAction, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -36,7 +38,17 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    mem,
+    mem::MaybeUninit,
+    ops::Range,
+    ptr, slice,
+    sync::Arc,
+    time::Instant,
+};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -117,6 +129,138 @@ impl InstanceBufferPool {
     }
 }
 
+struct CanvasMetalState {
+    pipelines: HashMap<u64, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
+    sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
+    capture_targets: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
+    diagnostics: CanvasFrameDiagnostics,
+}
+
+impl CanvasMetalState {
+    fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<Self> {
+        let sampler_desc = MTLSamplerDescriptor::new();
+        sampler_desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
+        sampler_desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
+        sampler_desc.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        sampler_desc.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        let sampler = device
+            .newSamplerStateWithDescriptor(&sampler_desc)
+            .context("creating Canvas linear sampler state")?;
+        Ok(Self {
+            pipelines: HashMap::new(),
+            sampler,
+            capture_targets: Vec::new(),
+            diagnostics: CanvasFrameDiagnostics::default(),
+        })
+    }
+
+    fn release_targets(&mut self) {
+        self.capture_targets.clear();
+        self.diagnostics.active_captures = 0;
+        self.diagnostics.live_targets = 0;
+        self.diagnostics.capture_alloc_bytes = 0;
+        self.diagnostics.readback_count = 0;
+        self.diagnostics.errors.clear();
+    }
+
+    fn ensure_targets(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        count: usize,
+        width: usize,
+        height: usize,
+    ) -> Result<()> {
+        let needs_rebuild = self.capture_targets.len() != count
+            || self
+                .capture_targets
+                .iter()
+                .any(|t| t.width() != width || t.height() != height);
+        if needs_rebuild {
+            self.capture_targets.clear();
+            let desc = MTLTextureDescriptor::new();
+            // SAFETY: width and height are positive viewport dimensions supported by Metal.
+            unsafe {
+                desc.setWidth(width);
+                desc.setHeight(height);
+            }
+            desc.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            desc.setStorageMode(MTLStorageMode::Private);
+            for _ in 0..count {
+                let tex = device
+                    .newTextureWithDescriptor(&desc)
+                    .context("allocating private Canvas subtree capture texture")?;
+                self.capture_targets.push(tex);
+            }
+        }
+        self.diagnostics.live_targets = self.capture_targets.len();
+        self.diagnostics.capture_alloc_bytes = self
+            .capture_targets
+            .iter()
+            .map(|t| t.width() * t.height() * 4)
+            .sum();
+        Ok(())
+    }
+
+    fn pipeline_for(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        pass: &CanvasEffectPass,
+    ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
+        let source = pass
+            .metal_source
+            .as_ref()
+            .context("CanvasEffectPass missing Metal shader source")?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        pass.shader_label.hash(&mut hasher);
+        source.hash(&mut hasher);
+        pass.vertex_entry.hash(&mut hasher);
+        pass.fragment_entry.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(existing) = self.pipelines.get(&key) {
+            return Ok(existing.clone());
+        }
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(source), None)
+            .with_context(|| format!("compiling Canvas Metal shader {}", pass.shader_label))?;
+        let vertex_fn = library
+            .newFunctionWithName(&NSString::from_str(&pass.vertex_entry))
+            .with_context(|| {
+                format!(
+                    "locating Canvas vertex entry {} in {}",
+                    pass.vertex_entry, pass.shader_label
+                )
+            })?;
+        let fragment_fn = library
+            .newFunctionWithName(&NSString::from_str(&pass.fragment_entry))
+            .with_context(|| {
+                format!(
+                    "locating Canvas fragment entry {} in {}",
+                    pass.fragment_entry, pass.shader_label
+                )
+            })?;
+        let desc = MTLRenderPipelineDescriptor::new();
+        desc.setLabel(Some(&NSString::from_str(&pass.shader_label)));
+        desc.setVertexFunction(Some(vertex_fn.as_ref()));
+        desc.setFragmentFunction(Some(fragment_fn.as_ref()));
+        // SAFETY: Color attachment 0 always exists on a newly allocated descriptor.
+        let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
+        att.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        att.setBlendingEnabled(true);
+        att.setRgbBlendOperation(MTLBlendOperation::Add);
+        att.setAlphaBlendOperation(MTLBlendOperation::Add);
+        att.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+        att.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+        att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        att.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+        let pipeline = device
+            .newRenderPipelineStateWithDescriptor_error(&desc)
+            .with_context(|| format!("creating Canvas Metal pipeline {}", pass.shader_label))?;
+        self.pipelines.insert(key, pipeline.clone());
+        Ok(pipeline)
+    }
+}
+
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
@@ -143,6 +287,7 @@ pub struct MetalRenderer {
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
+    canvas_state: CanvasMetalState,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -381,6 +526,8 @@ impl MetalRenderer {
         // SAFETY: The successful create call transfers ownership of this non-null cache.
         let core_video_texture_cache = unsafe { CFRetained::from_raw(cache) };
 
+        let canvas_state = CanvasMetalState::new(&device)?;
+
         Ok(Self {
             device,
             layer,
@@ -405,6 +552,7 @@ impl MetalRenderer {
             instance_buffer_pool,
             sprite_atlas,
             core_video_texture_cache,
+            canvas_state,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
         })
@@ -423,6 +571,10 @@ impl MetalRenderer {
 
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
         &self.sprite_atlas
+    }
+
+    pub fn canvas_diagnostics(&self) -> &CanvasFrameDiagnostics {
+        &self.canvas_state.diagnostics
     }
 
     pub fn presents_with_transaction(&self) -> bool {
@@ -509,6 +661,10 @@ impl MetalRenderer {
         texture: &ProtocolObject<dyn MTLTexture>,
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        if !scene.canvas_captures().is_empty() {
+            return self.render_frame_with_canvas_captures(scene, texture, viewport_size);
+        }
+        self.canvas_state.release_targets();
         let mut writer = InstanceBufferWriter::new(
             &self.device,
             &self.instance_buffer_pool,
@@ -555,6 +711,353 @@ impl MetalRenderer {
         }
 
         Ok(command_buffer)
+    }
+
+    fn render_frame_with_canvas_captures(
+        &mut self,
+        scene: &Scene,
+        texture: &ProtocolObject<dyn MTLTexture>,
+        viewport_size: Size<DevicePixels>,
+    ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
+        let encode_start = Instant::now();
+        let captures: Vec<CanvasCaptureRange> = scene.canvas_captures().to_vec();
+        let tex_w = texture.width();
+        let tex_h = texture.height();
+        let device = self.device.clone();
+        self.canvas_state
+            .ensure_targets(&device, captures.len(), tex_w, tex_h)?;
+        self.canvas_state.diagnostics.active_captures = captures.len();
+        self.canvas_state.diagnostics.readback_count = 0;
+        self.canvas_state.diagnostics.errors.clear();
+
+        let mut writer = InstanceBufferWriter::new(
+            &self.device,
+            &self.instance_buffer_pool,
+            self.is_unified_memory,
+        )?;
+        let command_queue = self.command_queue.clone();
+        let command_buffer = command_queue
+            .commandBuffer()
+            .context("creating Canvas command buffer")?;
+        let depth_texture = self.depth_texture_matching(texture)?;
+        let mut surface_textures = Vec::new();
+
+        // 1. Render each captured subtree into its own private BGRA8Unorm texture.
+        for (idx, capture) in captures.iter().enumerate() {
+            let subscene = scene.build_subscene(capture.operation_range.clone());
+            let bindings = write_instances(&subscene, &mut writer)?;
+            let capture_tex = self.canvas_state.capture_targets[idx].clone();
+            let encoder = new_command_encoder_with_load_action(
+                &command_buffer,
+                &capture_tex,
+                &depth_texture,
+                viewport_size,
+                MTLLoadAction::Clear,
+                MTLClearColor {
+                    red: 0.,
+                    green: 0.,
+                    blue: 0.,
+                    alpha: 0.,
+                },
+            )?;
+            self.encode_scene_batches(
+                &subscene,
+                &bindings,
+                viewport_size,
+                &encoder,
+                &mut surface_textures,
+            )?;
+            encoder.endEncoding();
+        }
+
+        // 2. Replay non-captured slices and custom effect passes in exact paint order.
+        let total_ops = scene.paint_operation_count();
+        let alpha = if self.opaque { 1. } else { 0. };
+        let mut cursor = 0usize;
+        let mut cleared_main = false;
+
+        let render_slice = |this: &mut Self,
+                            range: Range<usize>,
+                            cleared: &mut bool,
+                            writer: &mut InstanceBufferWriter,
+                            surface_textures: &mut Vec<CFRetained<CVMetalTexture>>|
+         -> Result<()> {
+            let subscene = scene.build_subscene(range);
+            let load_action = if *cleared {
+                MTLLoadAction::Load
+            } else {
+                *cleared = true;
+                MTLLoadAction::Clear
+            };
+            let encoder = new_command_encoder_with_load_action(
+                &command_buffer,
+                texture,
+                &depth_texture,
+                viewport_size,
+                load_action,
+                MTLClearColor {
+                    red: 0.,
+                    green: 0.,
+                    blue: 0.,
+                    alpha,
+                },
+            )?;
+            if !subscene.quads.is_empty()
+                || !subscene.shadows.is_empty()
+                || !subscene.paths.is_empty()
+                || !subscene.underlines.is_empty()
+                || !subscene.monochrome_sprites.is_empty()
+                || !subscene.polychrome_sprites.is_empty()
+                || !subscene.surfaces.is_empty()
+                || !subscene.native_views.is_empty()
+            {
+                let bindings = write_instances(&subscene, writer)?;
+                this.encode_scene_batches(
+                    &subscene,
+                    &bindings,
+                    viewport_size,
+                    &encoder,
+                    surface_textures,
+                )?;
+            }
+            encoder.endEncoding();
+            Ok(())
+        };
+
+        for (idx, capture) in captures.iter().enumerate() {
+            if cursor < capture.operation_range.start || !cleared_main {
+                render_slice(
+                    self,
+                    cursor..capture.operation_range.start,
+                    &mut cleared_main,
+                    &mut writer,
+                    &mut surface_textures,
+                )?;
+            }
+
+            if capture.effect_pass.transparent_overlay {
+                render_slice(
+                    self,
+                    capture.operation_range.clone(),
+                    &mut cleared_main,
+                    &mut writer,
+                    &mut surface_textures,
+                )?;
+            }
+
+            // Custom effect pass sampling capture_targets[idx]
+            let pipeline = match self
+                .canvas_state
+                .pipeline_for(&device, &capture.effect_pass)
+            {
+                Ok(p) => Some(p),
+                Err(err) => {
+                    self.canvas_state
+                        .diagnostics
+                        .errors
+                        .push(format!("{err:#}"));
+                    None
+                }
+            };
+            if let Some(pipeline) = pipeline {
+                let rpd = MTLRenderPassDescriptor::new();
+                // SAFETY: Color attachment 0 always exists on a newly allocated descriptor.
+                let color_att = unsafe { rpd.colorAttachments().objectAtIndexedSubscript(0) };
+                color_att.setTexture(Some(texture));
+                color_att.setLoadAction(MTLLoadAction::Load);
+                color_att.setStoreAction(MTLStoreAction::Store);
+                let encoder = command_buffer
+                    .renderCommandEncoderWithDescriptor(&rpd)
+                    .context("creating Canvas effect render pass")?;
+                encoder.setViewport(MTLViewport {
+                    originX: 0.0,
+                    originY: 0.0,
+                    width: tex_w as f64,
+                    height: tex_h as f64,
+                    znear: 0.0,
+                    zfar: 1.0,
+                });
+                let clipped = capture.bounds.intersect(&capture.content_mask.bounds);
+                let sx = clipped.origin.x.0.floor().max(0.0) as usize;
+                let sy = clipped.origin.y.0.floor().max(0.0) as usize;
+                let ex = (clipped.origin.x.0 + clipped.size.width.0)
+                    .ceil()
+                    .clamp(0.0, tex_w as f32) as usize;
+                let ey = (clipped.origin.y.0 + clipped.size.height.0)
+                    .ceil()
+                    .clamp(0.0, tex_h as f32) as usize;
+                if ex > sx && ey > sy {
+                    encoder.setScissorRect(MTLScissorRect {
+                        x: sx,
+                        y: sy,
+                        width: ex - sx,
+                        height: ey - sy,
+                    });
+                    encoder.setRenderPipelineState(&pipeline);
+                    let capture_tex = self.canvas_state.capture_targets[idx].clone();
+                    let sampler = self.canvas_state.sampler.clone();
+                    let uniforms: &[u8] = if capture.effect_pass.uniforms.is_empty() {
+                        &[0u8; 64]
+                    } else {
+                        &capture.effect_pass.uniforms
+                    };
+                    // SAFETY: Metal copies the uniform byte slice and retains texture/sampler for this pass.
+                    unsafe {
+                        encoder.setFragmentTexture_atIndex(Some(&*capture_tex), 0);
+                        encoder.setFragmentSamplerState_atIndex(Some(&*sampler), 0);
+                        encoder.setFragmentBytes_length_atIndex(
+                            ptr::NonNull::new_unchecked(uniforms.as_ptr() as *mut _),
+                            uniforms.len(),
+                            0,
+                        );
+                        encoder.setVertexBytes_length_atIndex(
+                            ptr::NonNull::new_unchecked(uniforms.as_ptr() as *mut _),
+                            uniforms.len(),
+                            0,
+                        );
+                        encoder.drawPrimitives_vertexStart_vertexCount(
+                            MTLPrimitiveType::Triangle,
+                            0,
+                            3,
+                        );
+                    }
+                }
+                encoder.endEncoding();
+            } else {
+                // Safe passthrough fallback if shader compilation fails: paint uncaptured subtree.
+                render_slice(
+                    self,
+                    capture.operation_range.clone(),
+                    &mut cleared_main,
+                    &mut writer,
+                    &mut surface_textures,
+                )?;
+            }
+
+            cursor = capture.operation_range.end;
+        }
+
+        if cursor < total_ops {
+            render_slice(
+                self,
+                cursor..total_ops,
+                &mut cleared_main,
+                &mut writer,
+                &mut surface_textures,
+            )?;
+        }
+
+        self.canvas_state.diagnostics.last_gpu_encode_us =
+            encode_start.elapsed().as_micros() as u64;
+
+        let instance_buffer_pool = self.instance_buffer_pool.clone();
+        let atlas_frame = self.sprite_atlas.begin_frame();
+        let frame_resources = Cell::new(Some((writer.finish(), surface_textures, atlas_frame)));
+        let block = RcBlock::new(
+            move |_: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                if let Some((instance_buffer, _surface_textures, atlas_frame)) =
+                    frame_resources.take()
+                {
+                    drop(atlas_frame);
+                    instance_buffer_pool.lock().release(instance_buffer);
+                }
+            },
+        );
+        // SAFETY: Metal copies the live block and invokes it once after this frame completes.
+        unsafe {
+            command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
+        }
+
+        Ok(command_buffer)
+    }
+
+    fn encode_scene_batches(
+        &mut self,
+        scene: &Scene,
+        instance_bindings: &InstanceBindings,
+        viewport_size: Size<DevicePixels>,
+        command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+        surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
+    ) -> Result<()> {
+        let depth_scale = quad_depth_scale(scene.quads.len());
+        // SAFETY: Metal copies both values, matching GlobalInputIndex slots.
+        unsafe {
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&viewport_size).cast(),
+                mem::size_of_val(&viewport_size),
+                GlobalInputIndex::ViewportSize as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                ptr::NonNull::from(&depth_scale).cast(),
+                mem::size_of_val(&depth_scale),
+                GlobalInputIndex::DepthScale as usize,
+            );
+        }
+
+        self.draw_opaque_quads(scene.quads.len(), instance_bindings, command_encoder);
+        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+
+        let mut quad_cursor: u32 = 0;
+        let mut path_tile_cursor = 0;
+        for batch in scene.batches() {
+            let (znear, zfar) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
+                (0.0, 1.0)
+            } else {
+                let depth = quad_depth(quad_cursor, depth_scale) as f64;
+                (depth, depth)
+            };
+            command_encoder.setViewport(MTLViewport {
+                originX: 0.0,
+                originY: 0.0,
+                width: i32::from(viewport_size.width) as f64,
+                height: i32::from(viewport_size.height) as f64,
+                znear,
+                zfar,
+            });
+
+            match batch {
+                PrimitiveBatch::Shadows(range) => {
+                    self.draw_shadows(range, instance_bindings, command_encoder)
+                }
+                PrimitiveBatch::Quads(range) => {
+                    quad_cursor += range.len() as u32;
+                    self.draw_quads(range, instance_bindings, command_encoder)
+                }
+                PrimitiveBatch::Paths(range) => {
+                    let tiles_start = path_tile_cursor;
+                    path_tile_cursor += scene.paths[range]
+                        .iter()
+                        .map(PaintedPath::tile_count)
+                        .sum::<usize>();
+                    self.draw_path_tiles(
+                        tiles_start..path_tile_cursor,
+                        instance_bindings,
+                        command_encoder,
+                    )
+                }
+                PrimitiveBatch::Underlines(range) => {
+                    self.draw_underlines(range, instance_bindings, command_encoder)
+                }
+                PrimitiveBatch::MonochromeSprites { texture_id, range } => self
+                    .draw_monochrome_sprites(texture_id, range, instance_bindings, command_encoder),
+                PrimitiveBatch::PolychromeSprites { texture_id, range } => self
+                    .draw_polychrome_sprites(texture_id, range, instance_bindings, command_encoder),
+                PrimitiveBatch::Surfaces(range) => {
+                    self.draw_surfaces(
+                        &scene.surfaces[range.clone()],
+                        range.start,
+                        instance_bindings,
+                        command_encoder,
+                        surface_textures,
+                    )?;
+                }
+                PrimitiveBatch::NativeViews(range) => {
+                    self.draw_native_views(range, instance_bindings, command_encoder)
+                }
+                PrimitiveBatch::SubpixelSprites { .. } => unreachable!(),
+            }
+        }
+        Ok(())
     }
 
     /// Renders the scene to a texture and returns the pixel data as an RGBA image.
@@ -824,7 +1327,6 @@ impl MetalRenderer {
 
         Ok(command_buffer)
     }
-
     fn depth_texture_matching(
         &mut self,
         target: &ProtocolObject<dyn MTLTexture>,
@@ -1287,6 +1789,24 @@ fn new_command_encoder_for_texture(
     viewport_size: Size<DevicePixels>,
     clear_color: MTLClearColor,
 ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
+    new_command_encoder_with_load_action(
+        command_buffer,
+        texture,
+        depth_texture,
+        viewport_size,
+        MTLLoadAction::Clear,
+        clear_color,
+    )
+}
+
+fn new_command_encoder_with_load_action(
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+    texture: &ProtocolObject<dyn MTLTexture>,
+    depth_texture: &ProtocolObject<dyn MTLTexture>,
+    viewport_size: Size<DevicePixels>,
+    load_action: MTLLoadAction,
+    clear_color: MTLClearColor,
+) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
     // SAFETY: Index zero is within the render pass's color attachment array.
     let color_attachment = unsafe {
@@ -1296,7 +1816,7 @@ fn new_command_encoder_for_texture(
     };
     color_attachment.setTexture(Some(texture));
     color_attachment.setStoreAction(MTLStoreAction::Store);
-    color_attachment.setLoadAction(MTLLoadAction::Clear);
+    color_attachment.setLoadAction(load_action);
     color_attachment.setClearColor(clear_color);
 
     let depth_attachment = render_pass_descriptor.depthAttachment();
@@ -1695,6 +2215,10 @@ impl MetalHeadlessRenderer {
             gpu_frame_times: Vec::new(),
         })
     }
+
+    pub fn canvas_diagnostics(&self) -> &CanvasFrameDiagnostics {
+        self.renderer.canvas_diagnostics()
+    }
 }
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -1888,5 +2412,213 @@ mod tests {
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+    }
+
+    #[test]
+    fn canvas_subtree_capture_runs_custom_metal_effect_and_releases_targets() -> Result<()> {
+        let instance_buffer_pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(instance_buffer_pool)?;
+        let viewport = size(DevicePixels(128), DevicePixels(64));
+        let full_bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(128.0), ScaledPixels(64.0)),
+        };
+        let capture_bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(16.0),
+                y: ScaledPixels(16.0),
+            },
+            size: size(ScaledPixels(32.0), ScaledPixels(32.0)),
+        };
+        let sibling_bounds = Bounds {
+            origin: Point {
+                x: ScaledPixels(80.0),
+                y: ScaledPixels(16.0),
+            },
+            size: size(ScaledPixels(32.0), ScaledPixels(32.0)),
+        };
+
+        let swap_rb_msl = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            struct VSOut {
+                float4 position [[position]];
+                float2 uv;
+            };
+            vertex VSOut vs_main(uint vid [[vertex_id]]) {
+                float2 pos[3] = { float2(-1.0, -1.0), float2(3.0, -1.0), float2(-1.0, 3.0) };
+                float2 p = pos[vid];
+                VSOut out;
+                out.position = float4(p, 0.0, 1.0);
+                out.uv = float2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+                return out;
+            }
+            fragment float4 fs_main(
+                VSOut in [[stage_in]],
+                texture2d<float> content [[texture(0)]],
+                sampler s [[sampler(0)]]
+            ) {
+                float4 c = content.sample(s, in.uv);
+                return float4(c.b, c.g, c.r, c.a);
+            }
+        "#;
+
+        let mut scene = Scene::default();
+        // Background dark quad
+        scene.insert_primitive(gpui::Quad {
+            bounds: full_bounds,
+            content_mask: ContentMask {
+                bounds: full_bounds,
+            },
+            background: gpui::black().into(),
+            ..Default::default()
+        });
+
+        // Captured red subtree inside [16..48, 16..48]
+        let start_op = scene.begin_canvas_capture();
+        scene.insert_primitive(gpui::Quad {
+            bounds: capture_bounds,
+            content_mask: ContentMask {
+                bounds: full_bounds,
+            },
+            background: gpui::red().into(),
+            ..Default::default()
+        });
+        scene
+            .end_canvas_capture(
+                start_op,
+                gpui::CanvasCaptureId(1),
+                capture_bounds,
+                ContentMask {
+                    bounds: full_bounds,
+                },
+                1.0,
+                CanvasEffectPass {
+                    id: gpui::CanvasEffectId(1),
+                    capture_id: gpui::CanvasCaptureId(1),
+                    bounds: capture_bounds,
+                    content_mask: ContentMask {
+                        bounds: full_bounds,
+                    },
+                    shader_label: "test-swap-rb".into(),
+                    metal_source: Some(swap_rb_msl.into()),
+                    wgsl_source: None,
+                    vertex_entry: "vs_main".into(),
+                    fragment_entry: "fs_main".into(),
+                    uniforms: vec![0u8; 64],
+                    transparent_overlay: false,
+                },
+            )
+            .expect("register capture range");
+
+        // Uncaptured green sibling outside [80..112, 16..48]
+        scene.insert_primitive(gpui::Quad {
+            bounds: sibling_bounds,
+            content_mask: ContentMask {
+                bounds: full_bounds,
+            },
+            background: gpui::green().into(),
+            ..Default::default()
+        });
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        let diag = renderer.canvas_diagnostics().clone();
+        assert_eq!(diag.active_captures, 1);
+        assert_eq!(diag.live_targets, 1);
+        assert_eq!(diag.readback_count, 0);
+        assert!(
+            diag.errors.is_empty(),
+            "Unexpected Metal errors: {:?}",
+            diag.errors
+        );
+
+        // Inside capture bounds: red quad was swapped to blue by the custom Metal shader!
+        let inside = image.get_pixel(32, 32).0;
+        assert!(
+            inside[2] > 180 && inside[0] < 60,
+            "Expected blue-swapped captured pixel inside capture bounds, got {:?}",
+            inside
+        );
+        // Outside capture bounds: sibling green (#008000 = [0, 128, 0, 255]) quad is completely untouched!
+        let outside = image.get_pixel(96, 32).0;
+        assert_eq!(
+            outside,
+            [0, 128, 0, 255],
+            "Expected untouched gpui::green() sibling pixel outside capture bounds, got {:?}",
+            outside
+        );
+
+        // Render uncaptured scene -> private capture targets must release immediately!
+        let mut plain = Scene::default();
+        plain.insert_primitive(gpui::Quad {
+            bounds: full_bounds,
+            content_mask: ContentMask {
+                bounds: full_bounds,
+            },
+            background: gpui::black().into(),
+            ..Default::default()
+        });
+        plain.finish();
+        let _ = renderer.render_scene_to_image(&plain, viewport)?;
+        let after = renderer.canvas_diagnostics();
+        assert_eq!(after.active_captures, 0);
+        assert_eq!(after.live_targets, 0);
+        assert_eq!(after.capture_alloc_bytes, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_invalid_shader_falls_back_to_uncaptured_subtree_without_crashing() -> Result<()> {
+        let instance_buffer_pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
+        let mut renderer = MetalRenderer::new_headless(instance_buffer_pool)?;
+        let viewport = size(DevicePixels(64), DevicePixels(64));
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(64.0), ScaledPixels(64.0)),
+        };
+        let mut scene = Scene::default();
+        let start_op = scene.begin_canvas_capture();
+        scene.insert_primitive(gpui::Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::red().into(),
+            ..Default::default()
+        });
+        scene
+            .end_canvas_capture(
+                start_op,
+                gpui::CanvasCaptureId(2),
+                bounds,
+                ContentMask { bounds },
+                1.0,
+                CanvasEffectPass {
+                    id: gpui::CanvasEffectId(2),
+                    capture_id: gpui::CanvasCaptureId(2),
+                    bounds,
+                    content_mask: ContentMask { bounds },
+                    shader_label: "broken-shader".into(),
+                    metal_source: Some("not valid metal syntax {{{".into()),
+                    wgsl_source: None,
+                    vertex_entry: "vs_main".into(),
+                    fragment_entry: "fs_main".into(),
+                    uniforms: vec![0u8; 64],
+                    transparent_overlay: false,
+                },
+            )
+            .expect("register capture");
+        scene.finish();
+
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        let diag = renderer.canvas_diagnostics();
+        assert_eq!(diag.errors.len(), 1);
+        // Safe passthrough fallback still renders the original red subtree!
+        let px = image.get_pixel(32, 32).0;
+        assert!(
+            px[0] > 200 && px[2] < 40,
+            "Expected red fallback subtree pixel on shader error, got {:?}",
+            px
+        );
+        Ok(())
     }
 }

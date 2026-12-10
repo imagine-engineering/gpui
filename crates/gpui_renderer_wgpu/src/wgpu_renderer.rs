@@ -1087,6 +1087,10 @@ impl WgpuRenderer {
         self.max_texture_size
     }
 
+    pub fn canvas_capabilities(&self) -> gpui::CanvasCapabilities {
+        gpui::CanvasCapabilities::wgpu_default()
+    }
+
     pub fn draw(&mut self, scene: &Scene) -> bool {
         #[cfg(target_family = "wasm")]
         if self.device_lost() {

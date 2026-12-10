@@ -5376,6 +5376,66 @@ impl Window {
         result
     }
 
+    /// Returns the active GPUI renderer's Canvas subtree-capture and effect capabilities.
+    pub fn canvas_capabilities(&self) -> crate::CanvasCapabilities {
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            crate::CanvasCapabilities::metal_default()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            crate::CanvasCapabilities::directx_default()
+        }
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            crate::CanvasCapabilities::wgpu_default()
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "windows",
+            target_os = "linux",
+            target_os = "freebsd"
+        )))]
+        {
+            crate::CanvasCapabilities::unsupported()
+        }
+    }
+
+    /// Captures the GPUI primitives painted by `paint_children` into an offscreen
+    /// render target and composites them back through `effect_pass`.
+    ///
+    /// Layout, prepaint, hitboxes, keyboard focus, text selection, and IME remain
+    /// standard GPUI behavior on the live child subtree.
+    pub fn paint_canvas_effect<R>(
+        &mut self,
+        id: crate::CanvasCaptureId,
+        bounds: Bounds<Pixels>,
+        mut effect_pass: crate::CanvasEffectPass,
+        paint_children: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, &'static str> {
+        self.invalidator.debug_assert_paint();
+
+        let scale_factor = self.scale_factor();
+        let scaled_bounds = bounds.scale(scale_factor);
+        let content_mask = self.snapped_content_mask();
+        effect_pass.capture_id = id;
+        effect_pass.bounds = scaled_bounds;
+        effect_pass.content_mask = content_mask.clone();
+
+        let start_op = self.next_frame.scene.begin_canvas_capture();
+        let result = paint_children(self);
+        self.next_frame.scene.end_canvas_capture(
+            start_op,
+            id,
+            scaled_bounds,
+            content_mask,
+            scale_factor,
+            effect_pass,
+        )?;
+        Ok(result)
+    }
+
     /// Paint the drop (non-inset) shadows from `shadows` into the scene at the current
     /// z-index. Inset shadows are skipped; paint those with [`Self::paint_inset_shadows`]
     /// after the element's background so they layer on top of the fill.
