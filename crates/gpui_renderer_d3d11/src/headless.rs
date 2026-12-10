@@ -362,6 +362,67 @@ mod tests {
     const BLACK: [u8; 4] = [0, 0, 0, 255];
 
     #[test]
+    fn canvas_composites_translucent_subtree_with_clip_and_shader_failure() -> Result<()> {
+        use gpui::{CanvasCaptureId, CanvasEffectId, CanvasEffectPass};
+
+        const SWAP_HLSL: &str = r#"
+            Texture2D<float4> child : register(t0);
+            cbuffer Params : register(b0) { float4 channels; }
+            float4 vs_main(uint id : SV_VertexID) : SV_Position {
+                const float2 points[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(points[id], 0, 1);
+            }
+            float4 fs_main(float4 position : SV_Position) : SV_Target {
+                return child.Load(int3(position.xy, 0)).bgra * channels;
+            }
+        "#;
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let child = solid_quad(0., 0., 32., 32., gpui::red().opacity(0.5));
+        let clip = solid_quad(0., 0., 24., 32., gpui::red()).content_mask;
+        let sibling = solid_quad(32., 0., 32., 32., gpui::blue());
+        for (source, expected_child, expected_unclipped) in [
+            (SWAP_HLSL, [0, 0, 128, 255], BLACK),
+            ("invalid HLSL", [128, 0, 0, 255], [128, 0, 0, 255]),
+        ] {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(child);
+            let capture_id = CanvasCaptureId(1);
+            scene
+                .end_canvas_capture(
+                    start,
+                    capture_id,
+                    child.bounds,
+                    clip.clone(),
+                    1.,
+                    CanvasEffectPass {
+                        id: CanvasEffectId(1),
+                        capture_id,
+                        bounds: child.bounds,
+                        content_mask: clip.clone(),
+                        shader_label: "Direct3D Canvas test".into(),
+                        metal_source: None,
+                        wgsl_source: None,
+                        hlsl_source: Some(source.into()),
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "fs_main".into(),
+                        uniforms: [1.0f32; 4].into_iter().flat_map(f32::to_ne_bytes).collect(),
+                        transparent_overlay: false,
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.insert_primitive(sibling);
+            scene.finish();
+
+            let image = renderer.render_scene_to_image(&scene, device_size(64, 32))?;
+            assert_pixel(&image, 16, 16, expected_child);
+            assert_pixel(&image, 28, 16, expected_unclipped);
+            assert_pixel(&image, 48, 16, BLUE);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn headless_renderer_draws_quads_with_distinct_colors() -> Result<()> {
         let mut renderer = D3D11HeadlessRenderer::new()?;
         let mut scene = Scene::default();

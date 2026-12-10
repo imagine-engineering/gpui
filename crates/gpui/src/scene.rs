@@ -100,12 +100,12 @@ impl CanvasCapabilities {
         }
     }
 
-    /// Default DirectX capabilities (requires Windows host validation).
+    /// Canvas subtree capture through the native Direct3D renderer.
     pub const fn directx_default() -> Self {
         Self {
             backend: CanvasBackendKind::DirectX,
-            supports_subtree_capture: false,
-            supports_custom_effects: false,
+            supports_subtree_capture: true,
+            supports_custom_effects: true,
             max_capture_dimension: 4096,
             max_capture_bytes: 64 * 1024 * 1024,
             max_active_captures: 8,
@@ -158,6 +158,10 @@ pub struct CanvasEffectPass {
     /// captured texture, and sampler at bindings 0, 1, and 2 respectively.
     /// The renderer draws a fullscreen triangle, clipped to the effect bounds.
     pub wgsl_source: Option<SharedString>,
+    /// HLSL source compiled on Direct3D 11. The renderer draws a clipped
+    /// fullscreen triangle with the captured texture at `t0`, linear clamp
+    /// sampler at `s0`, and the uniform constant buffer at `b0`.
+    pub hlsl_source: Option<SharedString>,
     /// Vertex shader entry point name (e.g. `"vs_main"`).
     pub vertex_entry: SharedString,
     /// Fragment shader entry point name (e.g. `"fs_main"`).
@@ -1666,6 +1670,7 @@ mod tests {
                     shader_label: "cached capture".into(),
                     metal_source: None,
                     wgsl_source: None,
+                    hlsl_source: None,
                     vertex_entry: "vs_main".into(),
                     fragment_entry: "fs_main".into(),
                     uniforms: Vec::new(),

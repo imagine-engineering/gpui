@@ -379,6 +379,7 @@ mod tests {
                         shader_label: "Canvas WGPU test".into(),
                         metal_source: None,
                         wgsl_source: Some(source.into()),
+                        hlsl_source: None,
                         vertex_entry: "vs_main".into(),
                         fragment_entry: "fs_main".into(),
                         uniforms: Vec::new(),

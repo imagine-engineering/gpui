@@ -68,6 +68,9 @@ use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 
+mod canvas;
+use canvas::CanvasDirectXState;
+
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
@@ -105,6 +108,7 @@ pub struct D3D11Renderer {
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
+    canvas: CanvasDirectXState,
     direct_composition: Option<DirectComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
@@ -277,6 +281,7 @@ impl D3D11Renderer {
             resources: Some(resources),
             globals,
             pipelines,
+            canvas: CanvasDirectXState::default(),
             direct_composition,
             font_rendering_params,
             invalidate_devices,
@@ -321,7 +326,12 @@ impl D3D11Renderer {
         self.resources.as_ref()?.render_target.clone()
     }
 
-    fn pre_draw(&self, clear_color: &[f32; 4], depth_scale: f32) -> Result<()> {
+    fn pre_draw(
+        &self,
+        target: &ID3D11RenderTargetView,
+        clear_color: Option<[f32; 4]>,
+        depth_scale: f32,
+    ) -> Result<()> {
         let resources = self.resources.as_ref().expect("resources missing");
         let device_context = &self
             .devices
@@ -348,13 +358,9 @@ impl D3D11Renderer {
             }],
         )?;
         unsafe {
-            device_context.ClearRenderTargetView(
-                resources
-                    .render_target_view
-                    .as_ref()
-                    .context("missing render target view")?,
-                clear_color,
-            );
+            if let Some(clear_color) = clear_color {
+                device_context.ClearRenderTargetView(target, &clear_color);
+            }
             device_context.ClearDepthStencilView(
                 resources
                     .depth_stencil_view
@@ -365,7 +371,7 @@ impl D3D11Renderer {
                 0,
             );
             device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
+                Some(&[Some(target.clone())]),
                 resources.depth_stencil_view.as_ref(),
             );
             device_context.RSSetViewports(Some(slice::from_ref(&resources.viewport)));
@@ -418,6 +424,7 @@ impl D3D11Renderer {
             }
 
             self.resources.take();
+            self.canvas = CanvasDirectXState::default();
             if let Some(devices) = &self.devices {
                 devices.device_context.OMSetRenderTargets(None, None);
                 devices.device_context.ClearState();
@@ -488,8 +495,93 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        let target = self
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.render_target_view.clone())
+            .context("missing render target view")?;
+        let captures = scene.canvas_captures();
+        if captures.len() > self.canvas_capabilities().max_active_captures
+            || !captures
+                .iter()
+                .any(|capture| capture.effect_pass.hlsl_source.is_some())
+        {
+            self.canvas.release_target();
+        } else {
+            let mut canvas = std::mem::take(&mut self.canvas);
+            let result = self.render_canvas(scene, &target, clear_color, &mut canvas);
+            self.canvas = canvas;
+            if result
+                .context("drawing DirectX Canvas frame")
+                .log_err()
+                .is_some()
+            {
+                return Ok(());
+            }
+            self.canvas.release_target();
+        }
+        self.render_primitives(scene, &target, Some(clear_color))
+    }
+
+    fn render_canvas(
+        &mut self,
+        scene: &Scene,
+        target: &ID3D11RenderTargetView,
+        clear_color: [f32; 4],
+        canvas: &mut CanvasDirectXState,
+    ) -> Result<()> {
+        let devices = self.devices.clone().context("missing DirectX devices")?;
+        let capture_target = canvas
+            .target(&devices.device, self.width, self.height)?
+            .render
+            .clone();
+        let mut cursor = 0;
+        let mut clear_color = Some(clear_color);
+        for capture in scene.canvas_captures() {
+            let range = &capture.operation_range;
+            if cursor < range.start || clear_color.is_some() {
+                let preceding = scene.build_subscene(cursor..range.start);
+                self.render_primitives(&preceding, target, clear_color.take())?;
+            }
+
+            let child = scene.build_subscene(range.clone());
+            let pass = &capture.effect_pass;
+            if pass.hlsl_source.is_none() {
+                self.render_primitives(&child, target, None)?;
+            } else {
+                if pass.transparent_overlay {
+                    self.render_primitives(&child, target, None)?;
+                }
+                self.render_primitives(&child, &capture_target, Some([0.; 4]))?;
+                let result =
+                    canvas.composite(&devices, target, self.globals.sampler.as_ref(), pass);
+                if result
+                    .with_context(|| format!("compositing Canvas shader {}", pass.shader_label))
+                    .log_err()
+                    .is_none()
+                    && !pass.transparent_overlay
+                {
+                    self.render_primitives(&child, target, None)?;
+                }
+            }
+            cursor = range.end;
+        }
+
+        if cursor < scene.paint_operation_count() {
+            let remaining = scene.build_subscene(cursor..scene.paint_operation_count());
+            self.render_primitives(&remaining, target, None)?;
+        }
+        Ok(())
+    }
+
+    fn render_primitives(
+        &mut self,
+        scene: &Scene,
+        target: &ID3D11RenderTargetView,
+        clear_color: Option<[f32; 4]>,
+    ) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
-        self.pre_draw(&clear_color, depth_scale)?;
+        self.pre_draw(target, clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -701,6 +793,7 @@ impl D3D11Renderer {
         }
         self.width = width;
         self.height = height;
+        self.canvas.release_target();
 
         // Clear the render target before resizing
         let devices = self.devices.as_ref().context("devices missing")?;
