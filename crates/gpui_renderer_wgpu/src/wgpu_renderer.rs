@@ -2799,6 +2799,10 @@ impl WgpuHeadlessRenderer {
     any(test, feature = "bench-support", feature = "test-support")
 ))]
 impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
+    fn canvas_capabilities(&self) -> gpui::CanvasCapabilities {
+        gpui::CanvasCapabilities::wgpu_default()
+    }
+
     fn render_scene_to_image(
         &mut self,
         scene: &Scene,

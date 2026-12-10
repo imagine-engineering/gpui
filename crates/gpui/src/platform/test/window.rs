@@ -769,6 +769,13 @@ impl PlatformWindow for TestWindow {
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {}
 
+    fn canvas_capabilities(&self) -> crate::CanvasCapabilities {
+        self.0.lock().renderer.as_deref().map_or_else(
+            crate::CanvasCapabilities::unsupported,
+            PlatformHeadlessRenderer::canvas_capabilities,
+        )
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
     }

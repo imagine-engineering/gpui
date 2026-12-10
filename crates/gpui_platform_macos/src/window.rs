@@ -2319,6 +2319,10 @@ impl PlatformWindow for MacWindow {
         self.0.lock().renderer.sprite_atlas().clone()
     }
 
+    fn canvas_capabilities(&self) -> gpui::CanvasCapabilities {
+        gpui::CanvasCapabilities::metal_default()
+    }
+
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
         None
     }

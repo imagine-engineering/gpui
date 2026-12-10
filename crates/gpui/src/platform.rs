@@ -1471,6 +1471,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
+    /// Canvas rendering support provided by this window's active renderer.
+    fn canvas_capabilities(&self) -> crate::CanvasCapabilities {
+        crate::CanvasCapabilities::unsupported()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
@@ -1535,6 +1540,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 /// A renderer for headless windows that can produce real rendered output.
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub trait PlatformHeadlessRenderer {
+    /// Canvas rendering support provided by this offscreen renderer.
+    fn canvas_capabilities(&self) -> crate::CanvasCapabilities {
+        crate::CanvasCapabilities::unsupported()
+    }
+
     /// Render a scene and return the result as an RGBA image.
     fn render_scene_to_image(
         &mut self,

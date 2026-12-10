@@ -5378,28 +5378,7 @@ impl Window {
 
     /// Returns the active GPUI renderer's Canvas subtree-capture and effect capabilities.
     pub fn canvas_capabilities(&self) -> crate::CanvasCapabilities {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        {
-            crate::CanvasCapabilities::metal_default()
-        }
-        #[cfg(target_os = "windows")]
-        {
-            crate::CanvasCapabilities::directx_default()
-        }
-        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-        {
-            crate::CanvasCapabilities::wgpu_default()
-        }
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "ios",
-            target_os = "windows",
-            target_os = "linux",
-            target_os = "freebsd"
-        )))]
-        {
-            crate::CanvasCapabilities::unsupported()
-        }
+        self.platform_window.canvas_capabilities()
     }
 
     /// Captures the GPUI primitives painted by `paint_children` into an offscreen

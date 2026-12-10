@@ -2011,6 +2011,13 @@ impl PlatformWindow for X11Window {
         client.update_ime_position(bounds);
     }
 
+    fn canvas_capabilities(&self) -> gpui::CanvasCapabilities {
+        self.0.state.borrow().renderer.as_ref().map_or_else(
+            gpui::CanvasCapabilities::unsupported,
+            WgpuRenderer::canvas_capabilities,
+        )
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.0.state.borrow().renderer.as_ref()?.gpu_specs()
     }

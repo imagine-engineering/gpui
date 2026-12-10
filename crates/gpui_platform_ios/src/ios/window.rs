@@ -1015,6 +1015,10 @@ impl PlatformWindow for IosWindow {
         false
     }
 
+    fn canvas_capabilities(&self) -> gpui::CanvasCapabilities {
+        gpui::CanvasCapabilities::metal_default()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         None
     }

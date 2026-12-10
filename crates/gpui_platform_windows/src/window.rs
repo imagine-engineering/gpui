@@ -1091,6 +1091,11 @@ impl PlatformWindow for WindowsWindow {
         self.inner.hwnd
     }
 
+    #[cfg(feature = "d3d11")]
+    fn canvas_capabilities(&self) -> gpui::CanvasCapabilities {
+        self.state.renderer.borrow().canvas_capabilities()
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.state.renderer.borrow().gpu_specs().log_err()
     }

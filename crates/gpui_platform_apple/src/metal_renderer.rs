@@ -261,7 +261,7 @@ impl CanvasMetalState {
         att.setBlendingEnabled(true);
         att.setRgbBlendOperation(MTLBlendOperation::Add);
         att.setAlphaBlendOperation(MTLBlendOperation::Add);
-        att.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+        att.setSourceRGBBlendFactor(MTLBlendFactor::One);
         att.setSourceAlphaBlendFactor(MTLBlendFactor::One);
         att.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
         att.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
@@ -2236,6 +2236,10 @@ impl MetalHeadlessRenderer {
 
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 impl gpui::PlatformHeadlessRenderer for MetalHeadlessRenderer {
+    fn canvas_capabilities(&self) -> gpui::CanvasCapabilities {
+        gpui::CanvasCapabilities::metal_default()
+    }
+
     fn render_scene_to_image(
         &mut self,
         scene: &Scene,
@@ -2598,9 +2602,21 @@ mod tests {
     }
 
     #[test]
-    fn canvas_invalid_shader_falls_back_to_uncaptured_subtree_without_crashing() -> Result<()> {
+    fn canvas_preserves_translucent_content_through_composition_and_shader_failure() -> Result<()> {
+        const COPY_MSL: &str = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 vs_main(uint id [[vertex_id]]) {
+                const float2 positions[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(positions[id], 0, 1);
+            }
+            fragment float4 fs_main(float4 position [[position]], texture2d<float> child [[texture(0)]]) {
+                return child.read(uint2(position.xy));
+            }
+        "#;
         let instance_buffer_pool = Arc::new(Mutex::new(InstanceBufferPool::default()));
         let mut renderer = MetalRenderer::new_headless(instance_buffer_pool)?;
+        renderer.update_transparency(true);
         let viewport = size(DevicePixels(64), DevicePixels(64));
         let bounds = Bounds {
             origin: Point::default(),
@@ -2619,7 +2635,12 @@ mod tests {
             .render_scene_to_image(&baseline, viewport)?
             .get_pixel(32, 32);
 
-        for transparent_overlay in [false, true] {
+        assert_eq!(expected.0, [128, 0, 0, 128]);
+        for (source, transparent_overlay, errors) in [
+            (COPY_MSL, false, 0),
+            ("not valid metal syntax {{{", false, 1),
+            ("not valid metal syntax {{{", true, 1),
+        ] {
             let mut scene = Scene::default();
             let start_op = scene.begin_canvas_capture();
             scene.insert_primitive(translucent_quad);
@@ -2635,8 +2656,8 @@ mod tests {
                         capture_id: gpui::CanvasCaptureId(2),
                         bounds,
                         content_mask: ContentMask { bounds },
-                        shader_label: "broken-shader".into(),
-                        metal_source: Some("not valid metal syntax {{{".into()),
+                        shader_label: "test-copy-translucent-subtree".into(),
+                        metal_source: Some(source.into()),
                         wgsl_source: None,
                         vertex_entry: "vs_main".into(),
                         fragment_entry: "fs_main".into(),
@@ -2648,7 +2669,7 @@ mod tests {
             scene.finish();
 
             let image = renderer.render_scene_to_image(&scene, viewport)?;
-            assert_eq!(renderer.canvas_diagnostics().errors.len(), 1);
+            assert_eq!(renderer.canvas_diagnostics().errors.len(), errors);
             assert_eq!(
                 *image.get_pixel(32, 32),
                 expected,

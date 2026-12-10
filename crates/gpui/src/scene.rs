@@ -138,6 +138,8 @@ impl CanvasCapabilities {
 }
 
 /// Custom GPU shader pass executed over a captured GPUI subtree texture.
+/// The texture contains premultiplied RGBA, and the fragment shader must
+/// return premultiplied RGBA for source-over composition.
 #[derive(Clone, Debug)]
 pub struct CanvasEffectPass {
     /// Stable identifier for this effect pass instance.

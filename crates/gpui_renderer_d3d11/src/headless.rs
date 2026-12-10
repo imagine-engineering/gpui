@@ -64,6 +64,10 @@ fn headless_font_rendering_params() -> FontRenderingParams {
 }
 
 impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
+    fn canvas_capabilities(&self) -> gpui::CanvasCapabilities {
+        gpui::CanvasCapabilities::directx_default()
+    }
+
     fn render_scene_to_image(
         &mut self,
         scene: &Scene,
