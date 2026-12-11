@@ -46,6 +46,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 ### Added
 
 - gpui: Add Canvas subtree capture and custom shader passes on Metal. The live child subtree still handles input and accessibility, and ordinary drawing is used if a shader fails to compile.
+- gpui: With `bench-support`, macOS windows can report Metal renderer CPU time, command-buffer execution, drawable presentation timestamps, and retained Canvas capture targets.
 - gpui_renderer_wgpu: Add native Canvas subtree capture and clipped fullscreen WGSL composition. The browser build continues to draw the ordinary subtree.
 - gpui: Add `StatefulInteractiveElement::aria_disabled` to mark elements disabled in the accessibility tree. ([#321](https://github.com/zed-industries/gpui/pull/321))
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))

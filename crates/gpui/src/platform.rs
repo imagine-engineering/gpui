@@ -1476,6 +1476,18 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         crate::CanvasCapabilities::unsupported()
     }
 
+    /// Enables or clears window profiling, returning whether this renderer implements it.
+    #[cfg(feature = "bench-support")]
+    fn set_canvas_window_profiling(&self, _enabled: bool) -> bool {
+        false
+    }
+
+    /// Drains completed window renderer samples without waiting for the GPU.
+    #[cfg(feature = "bench-support")]
+    fn poll_canvas_window_profile(&self) -> Option<crate::CanvasWindowProfileBatch> {
+        None
+    }
+
     fn gpu_specs(&self) -> Option<GpuSpecs>;
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);

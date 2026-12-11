@@ -8,6 +8,8 @@ use gpui::{
     DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth,
     quad_depth_scale, size,
 };
+#[cfg(feature = "bench-support")]
+use gpui::{CanvasWindowFrameProfile, CanvasWindowProfileBatch};
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
 use objc2::{Message, rc::Retained, runtime::ProtocolObject};
@@ -38,8 +40,6 @@ use objc2_metal::{MTLOrigin, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
-#[cfg(feature = "bench-support")]
-use std::collections::VecDeque;
 use std::{
     cell::Cell,
     collections::HashMap,
@@ -50,6 +50,12 @@ use std::{
     ptr, slice,
     sync::Arc,
     time::Instant,
+};
+#[cfg(feature = "bench-support")]
+use std::{
+    collections::VecDeque,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
 };
 
 #[cfg(not(feature = "runtime_shaders"))]
@@ -222,6 +228,7 @@ impl CanvasMetalState {
         self.diagnostics.active_captures = 0;
         self.diagnostics.live_targets = 0;
         self.diagnostics.capture_alloc_bytes = 0;
+        self.diagnostics.last_gpu_encode_us = 0;
         self.diagnostics.readback_count = 0;
         self.diagnostics.errors.clear();
     }
@@ -656,6 +663,78 @@ impl CanvasMetalEncoder<'_> {
     }
 }
 
+#[cfg(feature = "bench-support")]
+const MAX_PENDING_CANVAS_WINDOW_FRAMES: usize = 16;
+
+#[cfg(feature = "bench-support")]
+const PENDING_PRESENTATION: u64 = u64::MAX;
+
+#[cfg(feature = "bench-support")]
+struct PendingCanvasWindowFrame {
+    command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    presentation: Arc<AtomicU64>,
+    profile: CanvasWindowFrameProfile,
+}
+
+#[cfg(feature = "bench-support")]
+#[derive(Default)]
+struct MetalCanvasWindowProfile {
+    frames: VecDeque<PendingCanvasWindowFrame>,
+    evicted: usize,
+}
+
+#[cfg(feature = "bench-support")]
+impl MetalCanvasWindowProfile {
+    fn submit(&mut self, frame: PendingCanvasWindowFrame) {
+        if self.frames.len() == MAX_PENDING_CANVAS_WINDOW_FRAMES {
+            self.frames.pop_front();
+            self.evicted += 1;
+        }
+        self.frames.push_back(frame);
+    }
+
+    fn poll(&mut self) -> CanvasWindowProfileBatch {
+        let mut frames = Vec::new();
+        while let Some(frame) = self.frames.front() {
+            let status = frame.command_buffer.status();
+            let presentation = frame.presentation.load(Ordering::Relaxed);
+            if status != MTLCommandBufferStatus::Error
+                && (status != MTLCommandBufferStatus::Completed
+                    || presentation == PENDING_PRESENTATION)
+            {
+                break;
+            }
+            let frame = self.frames.pop_front().unwrap();
+            let mut profile = frame.profile;
+            profile.command_failed = status == MTLCommandBufferStatus::Error;
+            if !profile.command_failed {
+                profile.gpu_execution = metal_execution_duration(&frame.command_buffer);
+                let time = f64::from_bits(presentation);
+                profile.presented_host_seconds = (time.is_finite() && time > 0.0).then_some(time);
+            }
+            frames.push(profile);
+        }
+        CanvasWindowProfileBatch {
+            frames,
+            evicted: mem::take(&mut self.evicted),
+            pending: self.frames.len(),
+        }
+    }
+}
+
+#[cfg(feature = "bench-support")]
+fn metal_execution_duration(
+    command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+) -> Option<Duration> {
+    let start = command_buffer.GPUStartTime();
+    let end = command_buffer.GPUEndTime();
+    // Metal leaves GPUStartTime at 0.0 when GPU timing data is unavailable.
+    if start <= 0.0 {
+        return None;
+    }
+    Duration::try_from_secs_f64(end - start).ok()
+}
+
 pub struct MetalRenderer {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     layer: Option<Retained<CAMetalLayer>>,
@@ -683,6 +762,8 @@ pub struct MetalRenderer {
     sprite_atlas: Arc<MetalAtlas>,
     core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     canvas_state: CanvasMetalState,
+    #[cfg(feature = "bench-support")]
+    canvas_window_profile: Option<MetalCanvasWindowProfile>,
     /// Offscreen render target reused across `render_scene` calls when
     /// rendering headlessly without reading pixels back.
     #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
@@ -948,6 +1029,8 @@ impl MetalRenderer {
             sprite_atlas,
             core_video_texture_cache,
             canvas_state,
+            #[cfg(feature = "bench-support")]
+            canvas_window_profile: None,
             #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
             headless_render_target: None,
         })
@@ -970,6 +1053,23 @@ impl MetalRenderer {
 
     pub fn canvas_diagnostics(&self) -> &CanvasFrameDiagnostics {
         &self.canvas_state.diagnostics
+    }
+
+    #[cfg(feature = "bench-support")]
+    pub fn set_canvas_window_profiling(&mut self, enabled: bool) {
+        if enabled {
+            self.canvas_window_profile
+                .get_or_insert_with(Default::default);
+        } else {
+            self.canvas_window_profile = None;
+        }
+    }
+
+    #[cfg(feature = "bench-support")]
+    pub fn poll_canvas_window_profile(&mut self) -> Option<CanvasWindowProfileBatch> {
+        self.canvas_window_profile
+            .as_mut()
+            .map(MetalCanvasWindowProfile::poll)
     }
 
     pub fn presents_with_transaction(&self) -> bool {
@@ -1001,6 +1101,8 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        #[cfg(feature = "bench-support")]
+        let draw_started_at = self.canvas_window_profile.as_ref().map(|_| Instant::now());
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
@@ -1040,6 +1142,24 @@ impl MetalRenderer {
             }
         };
 
+        #[cfg(feature = "bench-support")]
+        let presentation = draw_started_at.map(|_| {
+            let presentation = Arc::new(AtomicU64::new(PENDING_PRESENTATION));
+            let time = presentation.clone();
+            let handler = RcBlock::new(
+                move |presented: ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                    // SAFETY: Metal provides a live drawable for the duration of this callback.
+                    let presented = unsafe { presented.as_ref() };
+                    // SAFETY: The callback is a valid block and Metal reports the drawable's host time.
+                    let seconds = unsafe { presented.presentedTime() };
+                    time.store(seconds.to_bits(), Ordering::Relaxed);
+                },
+            );
+            // SAFETY: Metal copies this live block and calls it with the presented drawable.
+            unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&handler)) };
+            presentation
+        });
+
         if self.presents_with_transaction {
             command_buffer.commit();
             command_buffer.waitUntilScheduled();
@@ -1047,6 +1167,26 @@ impl MetalRenderer {
         } else {
             command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
             command_buffer.commit();
+        }
+
+        #[cfg(feature = "bench-support")]
+        if let (Some(trace), Some(draw_started_at), Some(presentation)) = (
+            self.canvas_window_profile.as_mut(),
+            draw_started_at,
+            presentation,
+        ) {
+            trace.submit(PendingCanvasWindowFrame {
+                command_buffer,
+                presentation,
+                profile: CanvasWindowFrameProfile {
+                    draw_started_at,
+                    renderer_draw: draw_started_at.elapsed(),
+                    gpu_execution: None,
+                    presented_host_seconds: None,
+                    command_failed: false,
+                    canvas: self.canvas_state.diagnostics.clone(),
+                },
+            });
         }
     }
 
@@ -2705,12 +2845,8 @@ impl MetalHeadlessRenderer {
         while let Some(command_buffer) = self.pending_frames.front() {
             match command_buffer.status() {
                 MTLCommandBufferStatus::Completed => {
-                    let start = command_buffer.GPUStartTime();
-                    let end = command_buffer.GPUEndTime();
-                    // Metal leaves GPUStartTime at 0.0 when GPU timing data is unavailable.
-                    if start > 0.0 && end >= start {
-                        self.gpu_frame_times
-                            .push(std::time::Duration::from_secs_f64(end - start));
+                    if let Some(duration) = metal_execution_duration(command_buffer) {
+                        self.gpu_frame_times.push(duration);
                     }
                 }
                 MTLCommandBufferStatus::Error => {

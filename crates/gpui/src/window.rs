@@ -5394,6 +5394,18 @@ impl Window {
         self.platform_window.canvas_capabilities()
     }
 
+    /// Enables or clears window profiling, returning whether the renderer implements it.
+    #[cfg(feature = "bench-support")]
+    pub fn set_canvas_window_profiling(&self, enabled: bool) -> bool {
+        self.platform_window.set_canvas_window_profiling(enabled)
+    }
+
+    /// Drains completed renderer and presentation samples without waiting for the GPU.
+    #[cfg(feature = "bench-support")]
+    pub fn poll_canvas_window_profile(&self) -> Option<crate::CanvasWindowProfileBatch> {
+        self.platform_window.poll_canvas_window_profile()
+    }
+
     /// Captures the GPUI primitives painted by `paint_children` into an offscreen
     /// render target and composites them back through `effect_pass`.
     ///

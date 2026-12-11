@@ -2323,6 +2323,17 @@ impl PlatformWindow for MacWindow {
         gpui::CanvasCapabilities::metal_default()
     }
 
+    #[cfg(feature = "bench-support")]
+    fn set_canvas_window_profiling(&self, enabled: bool) -> bool {
+        self.0.lock().renderer.set_canvas_window_profiling(enabled);
+        true
+    }
+
+    #[cfg(feature = "bench-support")]
+    fn poll_canvas_window_profile(&self) -> Option<gpui::CanvasWindowProfileBatch> {
+        self.0.lock().renderer.poll_canvas_window_profile()
+    }
+
     fn gpu_specs(&self) -> Option<gpui::GpuSpecs> {
         None
     }

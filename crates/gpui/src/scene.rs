@@ -591,6 +591,37 @@ pub struct CanvasFrameDiagnostics {
     pub errors: Vec<String>,
 }
 
+/// Timings and Canvas target ownership for one submitted desktop frame.
+#[cfg(feature = "bench-support")]
+#[derive(Clone, Debug)]
+pub struct CanvasWindowFrameProfile {
+    /// Monotonic draw time in the process clock domain.
+    pub draw_started_at: std::time::Instant,
+    /// CPU wall time from the start of renderer drawing through submission.
+    pub renderer_draw: std::time::Duration,
+    /// Execution duration of the submitted GPU command buffer, when timed by the driver.
+    pub gpu_execution: Option<std::time::Duration>,
+    /// Monotonic host time of presentation in seconds, if reported by the drawable.
+    /// Use differences between these timestamps to measure presentation cadence.
+    pub presented_host_seconds: Option<f64>,
+    /// Whether the GPU command buffer finished with an error.
+    pub command_failed: bool,
+    /// Capture diagnostics at submission, before processing the next frame.
+    pub canvas: CanvasFrameDiagnostics,
+}
+
+/// Records returned by one nonblocking poll of a desktop window renderer.
+#[cfg(feature = "bench-support")]
+#[derive(Default, Debug)]
+pub struct CanvasWindowProfileBatch {
+    /// Completed frames in submission order.
+    pub frames: Vec<CanvasWindowFrameProfile>,
+    /// Samples evicted from the bounded queue since the last poll.
+    pub evicted: usize,
+    /// Submissions still waiting for GPU completion or presentation.
+    pub pending: usize,
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
