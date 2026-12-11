@@ -1,8 +1,12 @@
-use super::{DirectXRendererDevices, RENDER_TARGET_FORMAT, update_buffer};
+use super::{
+    DirectXRendererDevices, RENDER_TARGET_FORMAT, create_depth_stencil_state_with_compare,
+    create_depth_stencil_texture_and_view, update_buffer,
+};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
     CanvasCapabilities, CanvasCaptureId, CanvasCaptureRange, CanvasCaptureSampling,
-    CanvasEffectPass, CanvasEffectStage, CanvasHistoryPair, CanvasStageFormat, SharedString,
+    CanvasEffectPass, CanvasEffectStage, CanvasHistoryPair, CanvasMeshDraw, CanvasStageFormat,
+    SharedString,
 };
 use std::{collections::HashMap, ffi::CString, slice};
 use windows::{
@@ -17,15 +21,16 @@ use windows::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
                 D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
                 D3D11_BUFFER_DESC, D3D11_BUFFER_SRV, D3D11_BUFFER_SRV_0, D3D11_BUFFER_SRV_1,
-                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
+                D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_LESS_EQUAL,
+                D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_DEPTH_WRITE_MASK_ALL,
                 D3D11_FILL_SOLID, D3D11_FORMAT_SUPPORT_MIP_AUTOGEN, D3D11_RASTERIZER_DESC,
                 D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_RESOURCE_MISC_GENERATE_MIPS,
                 D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
                 D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
                 D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, ID3D11BlendState,
-                ID3D11Buffer, ID3D11Device, ID3D11PixelShader, ID3D11RasterizerState,
-                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
-                ID3D11Texture2D, ID3D11VertexShader,
+                ID3D11Buffer, ID3D11DepthStencilState, ID3D11Device, ID3D11PixelShader,
+                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
+                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
             },
             Dxgi::Common::{
                 DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -64,6 +69,7 @@ pub(super) struct CanvasDirectXState {
     pipelines: HashMap<(SharedString, SharedString, SharedString), Result<CanvasPipeline, String>>,
     composite: Option<(ID3D11BlendState, ID3D11RasterizerState)>,
     uniform_buffer: Option<(ID3D11Buffer, Vec<u8>)>,
+    mesh_depth_state: Option<ID3D11DepthStencilState>,
 }
 
 impl CanvasDirectXState {
@@ -294,6 +300,7 @@ impl CanvasDirectXState {
                     textures: [&source, &original, history_input],
                     sampler,
                     shader_buffer: shader_buffer.as_ref(),
+                    mesh: capture.mesh.filter(|mesh| mesh.stage == index),
                 },
             )?;
             source = target.sample.clone();
@@ -309,6 +316,7 @@ impl CanvasDirectXState {
                 textures: [&source, &original, history_input],
                 sampler,
                 shader_buffer: shader_buffer.as_ref(),
+                mesh: None,
             },
         )?;
         if let Some(entry) = self.histories.get_mut(&capture.id) {
@@ -324,6 +332,20 @@ impl CanvasDirectXState {
         if self.composite.is_none() {
             self.composite = Some(create_composite_states(device)?);
         }
+        let depth = if draw.mesh.is_some_and(|mesh| mesh.depth) {
+            if self.mesh_depth_state.is_none() {
+                self.mesh_depth_state = Some(create_depth_stencil_state_with_compare(
+                    device,
+                    D3D11_DEPTH_WRITE_MASK_ALL,
+                    D3D11_COMPARISON_LESS_EQUAL,
+                )?);
+            }
+            let (width, height) = draw.dimensions;
+            let (_, view) = create_depth_stencil_texture_and_view(device, width, height)?;
+            Some(view.context("creating Canvas mesh depth view")?)
+        } else {
+            None
+        };
         let (blend, rasterizer) = self
             .composite
             .as_ref()
@@ -369,9 +391,12 @@ impl CanvasDirectXState {
         });
         unsafe {
             let rasterizer_state = context.RSGetState().ok();
-            context.OMSetRenderTargets(Some(&[Some(draw.target.clone())]), None);
+            context.OMSetRenderTargets(Some(&[Some(draw.target.clone())]), depth.as_ref());
             if draw.clip.is_none() {
                 context.ClearRenderTargetView(draw.target, &[0.; 4]);
+            }
+            if let Some(depth) = &depth {
+                context.ClearDepthStencilView(depth, D3D11_CLEAR_DEPTH.0 as u32, 1., 0);
             }
             context.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: width as f32,
@@ -384,8 +409,10 @@ impl CanvasDirectXState {
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&draw.pipeline.vertex, None);
             context.PSSetShader(&draw.pipeline.fragment, None);
-            context.OMSetBlendState(draw.clip.is_some().then_some(blend), None, u32::MAX);
-            context.OMSetDepthStencilState(None, 0);
+            let blend =
+                (draw.clip.is_some() || draw.mesh.is_some_and(|mesh| mesh.blend)).then_some(blend);
+            context.OMSetBlendState(blend, None, u32::MAX);
+            context.OMSetDepthStencilState(depth.as_ref().and(self.mesh_depth_state.as_ref()), 0);
             context.VSSetConstantBuffers(0, Some(&[Some(uniforms.clone())]));
             context.PSSetConstantBuffers(0, Some(&[Some(uniforms.clone())]));
             context.PSSetSamplers(0, Some(&[draw.sampler.cloned()]));
@@ -394,7 +421,11 @@ impl CanvasDirectXState {
             let shader_buffer = [draw.shader_buffer.cloned()];
             context.VSSetShaderResources(3, Some(&shader_buffer));
             context.PSSetShaderResources(3, Some(&shader_buffer));
-            context.Draw(3, 0);
+            if let Some(mesh) = draw.mesh {
+                context.DrawInstanced(mesh.vertices, mesh.instances, 0, 0);
+            } else {
+                context.Draw(3, 0);
+            }
             // A stage output can be bound as an input by the next draw.
             context.VSSetShaderResources(3, Some(&[None]));
             context.PSSetShaderResources(0, Some(&[None, None, None, None]));
@@ -413,6 +444,7 @@ struct CanvasDraw<'a> {
     textures: [&'a ID3D11ShaderResourceView; 3],
     sampler: Option<&'a ID3D11SamplerState>,
     shader_buffer: Option<&'a ID3D11ShaderResourceView>,
+    mesh: Option<CanvasMeshDraw>,
 }
 
 fn create_shader_buffer(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11ShaderResourceView> {

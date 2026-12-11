@@ -507,6 +507,110 @@ mod tests {
     }
 
     #[test]
+    fn canvas_d3d11_draws_instanced_mesh_with_depth_and_blending() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasMeshDraw,
+            CanvasStageFormat,
+        };
+
+        let shader = r#"
+            Texture2D<float4> stage : register(t0);
+            struct Vertex {
+                float4 position : SV_Position;
+                float4 color : COLOR0;
+            };
+            Vertex vs_main(uint id : SV_VertexID, uint instance : SV_InstanceID) {
+                const float2 positions[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                Vertex output;
+                output.position = float4(positions[id], instance == 0 ? .25f : .75f, 1);
+                output.color = instance == 0 ? float4(.5f, 0, 0, .5f) : float4(0, 0, .5f, .5f);
+                return output;
+            }
+            float4 fs_mesh(Vertex vertex) : SV_Target0 { return vertex.color; }
+            float4 fs_main(float4 position : SV_Position) : SV_Target0 {
+                return stage.Load(int3(position.xy, 0));
+            }
+        "#;
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let bounds = gpui::Bounds::new(
+            gpui::Point::default(),
+            gpui::size(gpui::ScaledPixels(8.), gpui::ScaledPixels(8.)),
+        );
+        let id = CanvasCaptureId(1);
+        for (depth, blend, expected) in [
+            (true, false, [128, 0, 0, 255]),
+            (false, false, [0, 0, 128, 255]),
+            (false, true, [64, 0, 128, 255]),
+        ] {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: gpui::green().into(),
+                ..Default::default()
+            });
+            scene
+                .end_canvas_capture_with_resource_plan(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages: vec![CanvasEffectStage {
+                            size: gpui::size(8, 8),
+                            format: CanvasStageFormat::Rgba16Float,
+                            shader_label: "Canvas instanced mesh".into(),
+                            metal_source: None,
+                            wgsl_source: None,
+                            hlsl_source: Some(shader.into()),
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "fs_mesh".into(),
+                            uniforms: Vec::new(),
+                        }],
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas mesh composite".into(),
+                            metal_source: None,
+                            wgsl_source: None,
+                            hlsl_source: Some(shader.into()),
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "fs_main".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                    CanvasEffectResources {
+                        mesh: Some(CanvasMeshDraw {
+                            stage: 0,
+                            vertices: 3,
+                            instances: 2,
+                            depth,
+                            blend,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(16, 8))?;
+            assert_eq!(
+                image.get_pixel(4, 4).0,
+                expected,
+                "depth {depth} blend {blend}"
+            );
+            assert_eq!(image.get_pixel(10, 4).0, [0, 0, 0, 255]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn canvas_d3d11_samples_shader_data_larger_than_uniform_capacity() -> Result<()> {
         use gpui::{
             CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,

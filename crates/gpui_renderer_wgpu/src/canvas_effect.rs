@@ -2,8 +2,8 @@ use super::WgpuRendererCore;
 use anyhow::Result;
 use gpui::{
     CanvasCapabilities, CanvasCaptureId, CanvasCaptureRange, CanvasCaptureSampling,
-    CanvasEffectStage, CanvasHistoryPair, CanvasStageFormat, DevicePixels, Scene, SharedString,
-    Size,
+    CanvasEffectStage, CanvasHistoryPair, CanvasMeshDraw, CanvasStageFormat, DevicePixels, Scene,
+    SharedString, Size,
 };
 use gpui_util::collections::FxHashMap;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ type PipelineKey = (
     SharedString,
     SharedString,
     wgpu::TextureFormat,
+    bool,
     bool,
     bool,
 );
@@ -189,6 +190,7 @@ impl CanvasEffects {
         format: wgpu::TextureFormat,
         blend: bool,
         with_buffer: bool,
+        depth: bool,
     ) -> Option<wgpu::RenderPipeline> {
         let key = (
             shader.source.clone(),
@@ -197,6 +199,7 @@ impl CanvasEffects {
             format,
             blend,
             with_buffer,
+            depth,
         );
         if let Some(pipeline) = self.pipelines.get(&key) {
             return pipeline.clone();
@@ -240,7 +243,13 @@ impl CanvasEffects {
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
+            depth_stencil: depth.then_some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
             multisample: wgpu::MultisampleState::default(),
             multiview_mask: None,
             cache: None,
@@ -474,6 +483,7 @@ struct CanvasEncoder<'a> {
 }
 
 impl CanvasEncoder<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -482,6 +492,8 @@ impl CanvasEncoder<'_> {
         pipeline: &wgpu::RenderPipeline,
         uniforms: &[u8],
         scissor: Option<[u32; 4]>,
+        mesh: Option<CanvasMeshDraw>,
+        depth: Option<&wgpu::TextureView>,
     ) {
         let mut packed = uniforms.to_vec();
         packed.resize(packed.len().max(64).next_multiple_of(16), 0);
@@ -543,6 +555,14 @@ impl CanvasEncoder<'_> {
                     store: wgpu::StoreOp::Store,
                 },
             })],
+            depth_stencil_attachment: depth.map(|view| wgpu::RenderPassDepthStencilAttachment {
+                view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(1.0),
+                    store: wgpu::StoreOp::Discard,
+                }),
+                stencil_ops: None,
+            }),
             ..Default::default()
         });
         render.set_pipeline(pipeline);
@@ -550,7 +570,8 @@ impl CanvasEncoder<'_> {
         if let Some([x, y, width, height]) = scissor {
             render.set_scissor_rect(x, y, width, height);
         }
-        render.draw(0..3, 0..1);
+        let (vertices, instances) = mesh.map_or((3, 1), |mesh| (mesh.vertices, mesh.instances));
+        render.draw(0..vertices, 0..instances);
     }
 }
 
@@ -627,11 +648,14 @@ impl WgpuRendererCore {
                     format,
                     true,
                     with_buffer,
+                    false,
                 )?;
                 let intermediate = capture
                     .stages
                     .iter()
-                    .map(|stage| {
+                    .enumerate()
+                    .map(|(index, stage)| {
+                        let mesh = capture.mesh.filter(|mesh| mesh.stage == index);
                         effects.pipeline(
                             &device,
                             CanvasShader {
@@ -641,8 +665,9 @@ impl WgpuRendererCore {
                                 fragment: &stage.fragment_entry,
                             },
                             stage_format(stage),
-                            false,
+                            mesh.is_some_and(|mesh| mesh.blend),
                             with_buffer,
+                            mesh.is_some_and(|mesh| mesh.depth),
                         )
                     })
                     .collect::<Option<Vec<_>>>()?;
@@ -757,6 +782,25 @@ impl WgpuRendererCore {
                         .next()
                         .ok_or_else(|| anyhow::anyhow!("missing WGPU Canvas scratch output"))?
                 };
+                let mesh = capture.mesh.filter(|mesh| mesh.stage == index);
+                let depth = mesh.filter(|mesh| mesh.depth).map(|_| {
+                    let texture = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("Canvas mesh depth"),
+                        size: wgpu::Extent3d {
+                            width: stage.size.width,
+                            height: stage.size.height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Depth32Float,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[],
+                        texture_binding_view_dimension: None,
+                    });
+                    texture.create_view(&wgpu::TextureViewDescriptor::default())
+                });
                 draw.draw(
                     &mut encoder,
                     target,
@@ -764,6 +808,8 @@ impl WgpuRendererCore {
                     pipeline,
                     &stage.uniforms,
                     None,
+                    mesh,
+                    depth.as_ref(),
                 );
                 source = target;
             }
@@ -774,6 +820,8 @@ impl WgpuRendererCore {
                 &composite,
                 &capture.effect_pass.uniforms,
                 Some([x, y, right - x, bottom - y]),
+                None,
+                None,
             );
             let commands = encoder.finish();
             if let Some(error) = gpui::block_on(validation.pop()) {
@@ -829,6 +877,112 @@ mod tests {
             return textureSample(content, linear_sampler, in.uv).bgra;
         }
     "#;
+
+    #[test]
+    fn canvas_wgpu_draws_instanced_mesh_with_depth_and_blending() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasMeshDraw,
+            CanvasStageFormat,
+        };
+
+        let shader = r#"
+            @group(0) @binding(1) var stage: texture_2d<f32>;
+            struct Vertex {
+                @builtin(position) position: vec4f,
+                @location(0) color: vec4f,
+            }
+            @vertex fn vs_main(@builtin(vertex_index) id: u32, @builtin(instance_index) inst: u32) -> Vertex {
+                let points = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+                let position = vec4f(points[id], select(0.75, 0.25, inst == 0u), 1);
+                let color = select(vec4f(0, 0, 0.5, 0.5), vec4f(0.5, 0, 0, 0.5), inst == 0u);
+                return Vertex(position, color);
+            }
+            @fragment fn fs_mesh(v: Vertex) -> @location(0) vec4f { return v.color; }
+            @fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+                return textureLoad(stage, vec2i(position.xy), 0);
+            }
+        "#;
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let bounds = gpui::Bounds::new(
+            gpui::Point::default(),
+            gpui::size(gpui::ScaledPixels(8.), gpui::ScaledPixels(8.)),
+        );
+        let id = CanvasCaptureId(1);
+        for (depth, blend, expected) in [
+            (true, false, [128, 0, 0, 255]),
+            (false, false, [0, 0, 128, 255]),
+            (false, true, [64, 0, 128, 255]),
+        ] {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: gpui::green().into(),
+                ..Default::default()
+            });
+            scene
+                .end_canvas_capture_with_resource_plan(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages: vec![CanvasEffectStage {
+                            size: gpui::size(8, 8),
+                            format: CanvasStageFormat::Rgba16Float,
+                            shader_label: "Canvas instanced mesh".into(),
+                            metal_source: None,
+                            wgsl_source: Some(shader.into()),
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "fs_mesh".into(),
+                            uniforms: Vec::new(),
+                        }],
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas mesh composite".into(),
+                            metal_source: None,
+                            wgsl_source: Some(shader.into()),
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "fs_main".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                    CanvasEffectResources {
+                        mesh: Some(CanvasMeshDraw {
+                            stage: 0,
+                            vertices: 3,
+                            instances: 2,
+                            depth,
+                            blend,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(
+                &scene,
+                gpui::size(gpui::DevicePixels(16), gpui::DevicePixels(8)),
+            )?;
+            assert_eq!(
+                image.get_pixel(4, 4).0,
+                expected,
+                "depth {depth} blend {blend}"
+            );
+            assert_eq!(image.get_pixel(10, 4).0, [0, 0, 0, 255]);
+        }
+        Ok(())
+    }
 
     #[test]
     fn canvas_wgpu_samples_shader_data_larger_than_uniform_capacity() -> Result<()> {

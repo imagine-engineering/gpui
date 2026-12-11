@@ -139,8 +139,10 @@ impl CanvasCapabilities {
 }
 
 /// Custom GPU shader pass executed over a captured GPUI subtree texture.
-/// The texture contains premultiplied RGBA, and the fragment shader must
-/// return premultiplied RGBA for source-over composition.
+/// The texture contains premultiplied RGBA in full drawable coordinates,
+/// including when the effect covers a smaller child. Convert child-local
+/// sample positions to drawable coordinates before reading the capture.
+/// The fragment shader must return premultiplied RGBA for source-over composition.
 #[derive(Clone, Debug)]
 pub struct CanvasEffectPass {
     /// Stable identifier for this effect pass instance.
@@ -197,6 +199,8 @@ impl CanvasStageFormat {
 /// Stage zero samples the capture as its first input. Later stages and the
 /// composite sample the preceding output as their first input. The live
 /// capture is also available as the second input throughout the chain.
+/// The capture uses full drawable coordinates. Intermediate and history
+/// textures use their declared dimensions with a local origin.
 /// Metal and Direct3D 11 bind the inputs at texture indices 0 and 1. WGPU binds them at
 /// group 0 bindings 1 and 3. A retained history binds the previous step at
 /// texture index 2 on Metal and Direct3D 11 or group 0 binding 4 on native WGPU.
@@ -281,6 +285,35 @@ impl CanvasShaderBuffer {
     }
 }
 
+/// Draws an instanced triangle list in one intermediate Canvas stage.
+///
+/// The shader supplies positions from its vertex and instance indices. The
+/// optional depth attachment uses the 0–1 range with smaller depths nearer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanvasMeshDraw {
+    /// Intermediate stage to draw with this geometry instead of the fullscreen triangle.
+    pub stage: usize,
+    /// Vertex count per instance. Each consecutive group of three is a triangle.
+    pub vertices: u32,
+    /// Number of instances.
+    pub instances: u32,
+    /// Enables depth testing and writes in this stage.
+    pub depth: bool,
+    /// Blends the premultiplied fragment color over earlier fragments in this stage.
+    pub blend: bool,
+}
+
+/// Optional GPU resources and geometry attached to one live Canvas capture.
+#[derive(Clone, Debug, Default)]
+pub struct CanvasEffectResources {
+    /// Retained history for one intermediate stage.
+    pub history: Option<CanvasFrameHistory>,
+    /// Immutable data available to each shader in the chain.
+    pub shader_buffer: Option<CanvasShaderBuffer>,
+    /// Optional geometry for one intermediate stage.
+    pub mesh: Option<CanvasMeshDraw>,
+}
+
 /// Recorded subtree operation range captured offscreen and composited through an effect pass.
 #[derive(Clone, Debug)]
 pub struct CanvasCaptureRange {
@@ -304,6 +337,8 @@ pub struct CanvasCaptureRange {
     pub history: Option<CanvasFrameHistory>,
     /// Optional read-only data shared by every pass in the chain.
     pub shader_buffer: Option<CanvasShaderBuffer>,
+    /// Optional triangle geometry for one intermediate stage.
+    pub mesh: Option<CanvasMeshDraw>,
 }
 
 impl CanvasCaptureRange {
@@ -333,11 +368,21 @@ impl CanvasCaptureRange {
 
     /// Payload bytes beyond the original capture texture.
     pub fn additional_gpu_bytes(&self) -> Option<usize> {
-        self.stage_texture_bytes()?.checked_add(
+        let bytes = self.stage_texture_bytes()?.checked_add(
             self.shader_buffer
                 .as_ref()
                 .map_or(0, |data| data.bytes().len()),
-        )
+        )?;
+        if let Some(mesh) = self.mesh.filter(|mesh| mesh.depth) {
+            let extent = self.stages.get(mesh.stage)?.size;
+            bytes.checked_add(
+                (extent.width as usize)
+                    .checked_mul(extent.height as usize)?
+                    .checked_mul(4)?,
+            )
+        } else {
+            Some(bytes)
+        }
     }
 }
 
@@ -589,6 +634,33 @@ impl Scene {
         history: Option<CanvasFrameHistory>,
         shader_buffer: Option<CanvasShaderBuffer>,
     ) -> Result<(), &'static str> {
+        self.end_canvas_capture_with_resource_plan(
+            start_op,
+            id,
+            bounds,
+            content_mask,
+            scale_factor,
+            chain,
+            CanvasEffectResources {
+                history,
+                shader_buffer,
+                mesh: None,
+            },
+        )
+    }
+
+    /// Registers a capture with its optional shader data, history and geometry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn end_canvas_capture_with_resource_plan(
+        &mut self,
+        start_op: usize,
+        id: CanvasCaptureId,
+        bounds: Bounds<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
+        scale_factor: f32,
+        chain: CanvasEffectChain,
+        resources: CanvasEffectResources,
+    ) -> Result<(), &'static str> {
         self.register_canvas_capture(CanvasCaptureRange {
             id,
             bounds,
@@ -598,8 +670,9 @@ impl Scene {
             effect_pass: chain.composite,
             sampling: chain.sampling,
             stages: chain.stages,
-            history,
-            shader_buffer,
+            history: resources.history,
+            shader_buffer: resources.shader_buffer,
+            mesh: resources.mesh,
         })
     }
 
@@ -627,7 +700,6 @@ impl Scene {
         if capture.stages.len() > 4 {
             return Err("Canvas effect chains support up to four intermediate stages");
         }
-        let mut bytes = capture.sampling.texture_bytes(pw as u32, ph as u32, 4);
         for stage in &capture.stages {
             let extent = 1..=caps.max_capture_dimension;
             if !extent.contains(&stage.size.width) || !extent.contains(&stage.size.height) {
@@ -636,22 +708,37 @@ impl Scene {
             if stage.uniforms.len() > 4096 {
                 return Err("canvas stage uniforms exceed 4096 bytes");
             }
-            bytes = bytes.and_then(|total| total.checked_add(stage.texture_bytes()?));
         }
-        if let Some(history) = capture.history {
-            let stage = capture
-                .stages
-                .get(history.stage)
-                .ok_or("invalid Canvas history stage")?;
-            bytes = bytes.and_then(|total| total.checked_add(stage.texture_bytes()?));
+        if capture
+            .history
+            .is_some_and(|history| history.stage >= capture.stages.len())
+        {
+            return Err("invalid Canvas history stage");
         }
-        if let Some(data) = &capture.shader_buffer {
-            let len = data.bytes().len();
-            if len == 0 {
-                return Err("empty Canvas shader buffer");
+        if capture
+            .shader_buffer
+            .as_ref()
+            .is_some_and(|data| data.bytes().is_empty())
+        {
+            return Err("empty Canvas shader buffer");
+        }
+        if let Some(mesh) = capture.mesh {
+            if mesh.stage >= capture.stages.len() {
+                return Err("invalid Canvas mesh stage");
             }
-            bytes = bytes.and_then(|total| total.checked_add(len));
+            let work = u64::from(mesh.vertices) * u64::from(mesh.instances);
+            if mesh.vertices == 0
+                || mesh.vertices % 3 != 0
+                || mesh.instances == 0
+                || work > (caps.max_capture_bytes as u64 / 16)
+            {
+                return Err("invalid Canvas mesh draw extent");
+            }
         }
+        let bytes = capture
+            .sampling
+            .texture_bytes(pw as u32, ph as u32, 4)
+            .and_then(|total| total.checked_add(capture.additional_gpu_bytes()?));
         if !bytes.is_some_and(|bytes| bytes <= caps.max_capture_bytes) {
             return Err("canvas capture allocation exceeds backend byte budget");
         }
@@ -2104,6 +2191,96 @@ mod tests {
         assert_eq!(capture.additional_gpu_bytes(), Some(8192));
         let recorded = capture.shader_buffer.as_ref().unwrap();
         assert!(Arc::ptr_eq(&recorded.0, &data.0));
+    }
+
+    #[test]
+    fn canvas_mesh_validates_draw_extent_and_accounts_for_depth_memory() {
+        let bounds = square(0.);
+        let id = CanvasCaptureId(1);
+        let mask = ContentMask { bounds };
+        let mut chain = CanvasEffectChain {
+            sampling: CanvasCaptureSampling::Base,
+            stages: vec![CanvasEffectStage {
+                size: size(3072, 3072),
+                format: CanvasStageFormat::Rgba8Unorm,
+                shader_label: "mesh stage".into(),
+                metal_source: None,
+                wgsl_source: None,
+                hlsl_source: None,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "fs_mesh".into(),
+                uniforms: Vec::new(),
+            }],
+            composite: CanvasEffectPass {
+                id: CanvasEffectId(id.0),
+                capture_id: id,
+                bounds,
+                content_mask: mask.clone(),
+                shader_label: "mesh composite".into(),
+                metal_source: None,
+                wgsl_source: None,
+                hlsl_source: None,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "fs_main".into(),
+                uniforms: Vec::new(),
+                transparent_overlay: false,
+            },
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        let register = |scene: &mut Scene, chain, mesh| {
+            scene.end_canvas_capture_with_resource_plan(
+                0,
+                id,
+                bounds,
+                mask.clone(),
+                1.,
+                chain,
+                CanvasEffectResources {
+                    mesh: Some(mesh),
+                    ..Default::default()
+                },
+            )
+        };
+        let mesh = CanvasMeshDraw {
+            stage: 0,
+            vertices: 3,
+            instances: 2,
+            depth: true,
+            blend: false,
+        };
+        assert_eq!(
+            register(
+                &mut scene,
+                chain.clone(),
+                CanvasMeshDraw { stage: 1, ..mesh }
+            ),
+            Err("invalid Canvas mesh stage"),
+        );
+        assert_eq!(
+            register(
+                &mut scene,
+                chain.clone(),
+                CanvasMeshDraw {
+                    vertices: 4,
+                    ..mesh
+                }
+            ),
+            Err("invalid Canvas mesh draw extent"),
+        );
+        assert_eq!(
+            register(&mut scene, chain.clone(), mesh),
+            Err("canvas capture allocation exceeds backend byte budget"),
+        );
+        chain.stages[0].size = size(8, 8);
+        register(&mut scene, chain, mesh).unwrap();
+        scene.finish();
+
+        let mut replay = Scene::default();
+        replay.replay(0..scene.len(), &scene);
+        let capture = &replay.canvas_captures()[0];
+        assert_eq!(capture.mesh, Some(mesh));
+        assert_eq!(capture.additional_gpu_bytes(), Some(8 * 8 * (4 + 4)));
     }
 
     #[test]

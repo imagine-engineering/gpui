@@ -4,8 +4,8 @@ use block2::RcBlock;
 use gpui::{
     AtlasTextureId, Bounds, CanvasCapabilities, CanvasCaptureId, CanvasCaptureRange,
     CanvasCaptureSampling, CanvasEffectPass, CanvasEffectStage, CanvasFrameDiagnostics,
-    CanvasHistoryPair, CanvasStageFormat, ContentMask, DevicePixels, PaintSurface, PaintedPath,
-    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    CanvasHistoryPair, CanvasMeshDraw, CanvasStageFormat, ContentMask, DevicePixels, PaintSurface,
+    PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -174,6 +174,7 @@ fn canvas_stage_texture(
 struct CanvasMetalState {
     pipelines: HashMap<u64, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
+    mesh_depth_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
     capture_targets: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     stage_targets: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     histories: HashMap<CanvasCaptureId, CanvasMetalHistory>,
@@ -191,9 +192,16 @@ impl CanvasMetalState {
         let sampler = device
             .newSamplerStateWithDescriptor(&sampler_desc)
             .context("creating Canvas linear sampler state")?;
+        let depth = MTLDepthStencilDescriptor::new();
+        depth.setDepthCompareFunction(MTLCompareFunction::LessEqual);
+        depth.setDepthWriteEnabled(true);
+        let mesh_depth_state = device
+            .newDepthStencilStateWithDescriptor(&depth)
+            .context("creating Canvas mesh depth state")?;
         Ok(Self {
             pipelines: HashMap::new(),
             sampler,
+            mesh_depth_state,
             capture_targets: Vec::new(),
             stage_targets: Vec::new(),
             histories: HashMap::new(),
@@ -353,6 +361,7 @@ impl CanvasMetalState {
         shader: CanvasMetalShader<'_>,
         format: MTLPixelFormat,
         blend: bool,
+        depth: bool,
     ) -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>> {
         let source = shader
             .source
@@ -364,6 +373,7 @@ impl CanvasMetalState {
         shader.fragment.hash(&mut hasher);
         format.0.hash(&mut hasher);
         blend.hash(&mut hasher);
+        depth.hash(&mut hasher);
         let key = hasher.finish();
         if let Some(existing) = self.pipelines.get(&key) {
             return Ok(existing.clone());
@@ -391,6 +401,9 @@ impl CanvasMetalState {
         desc.setLabel(Some(&NSString::from_str(&shader.label)));
         desc.setVertexFunction(Some(vertex_fn.as_ref()));
         desc.setFragmentFunction(Some(fragment_fn.as_ref()));
+        if depth {
+            desc.setDepthAttachmentPixelFormat(MTLPixelFormat::Depth32Float);
+        }
         // SAFETY: Color attachment 0 always exists on a newly allocated descriptor.
         let att = unsafe { desc.colorAttachments().objectAtIndexedSubscript(0) };
         att.setPixelFormat(format);
@@ -467,9 +480,29 @@ struct CanvasMetalEncoder<'a> {
     capture: &'a ProtocolObject<dyn MTLTexture>,
     history: Option<&'a ProtocolObject<dyn MTLTexture>>,
     shader_buffer: Option<&'a ProtocolObject<dyn MTLBuffer>>,
+    mesh_depth_state: &'a ProtocolObject<dyn MTLDepthStencilState>,
+}
+
+fn canvas_mesh_depth(
+    device: &ProtocolObject<dyn MTLDevice>,
+    target: &ProtocolObject<dyn MTLTexture>,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let descriptor = MTLTextureDescriptor::new();
+    // SAFETY: The existing color target provides a valid extent for this device.
+    unsafe {
+        descriptor.setWidth(target.width());
+        descriptor.setHeight(target.height());
+    }
+    descriptor.setPixelFormat(MTLPixelFormat::Depth32Float);
+    descriptor.setUsage(MTLTextureUsage::RenderTarget);
+    descriptor.setStorageMode(MTLStorageMode::Private);
+    device
+        .newTextureWithDescriptor(&descriptor)
+        .context("allocating Canvas mesh depth")
 }
 
 impl CanvasMetalEncoder<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn draw(
         &self,
         target: &ProtocolObject<dyn MTLTexture>,
@@ -477,6 +510,8 @@ impl CanvasMetalEncoder<'_> {
         pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
         uniforms: &[u8],
         scissor: Option<MTLScissorRect>,
+        mesh: Option<CanvasMeshDraw>,
+        depth: Option<&ProtocolObject<dyn MTLTexture>>,
     ) -> Result<()> {
         let descriptor = MTLRenderPassDescriptor::new();
         // SAFETY: Color attachment zero exists on a new render pass descriptor.
@@ -494,6 +529,13 @@ impl CanvasMetalEncoder<'_> {
                 alpha: 0.,
             });
         }
+        if let Some(depth) = depth {
+            let attachment = descriptor.depthAttachment();
+            attachment.setTexture(Some(depth));
+            attachment.setLoadAction(MTLLoadAction::Clear);
+            attachment.setStoreAction(MTLStoreAction::DontCare);
+            attachment.setClearDepth(1.0);
+        }
         let encoder = self
             .commands
             .renderCommandEncoderWithDescriptor(&descriptor)
@@ -510,6 +552,9 @@ impl CanvasMetalEncoder<'_> {
             encoder.setScissorRect(scissor);
         }
         encoder.setRenderPipelineState(pipeline);
+        if depth.is_some() {
+            encoder.setDepthStencilState(Some(self.mesh_depth_state));
+        }
         let uniforms = if uniforms.is_empty() {
             &[0u8; 64][..]
         } else {
@@ -528,7 +573,16 @@ impl CanvasMetalEncoder<'_> {
                 encoder.setVertexBuffer_offset_atIndex(Some(data), 0, 1);
                 encoder.setFragmentBuffer_offset_atIndex(Some(data), 0, 1);
             }
-            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            if let Some(mesh) = mesh {
+                encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                    MTLPrimitiveType::Triangle,
+                    0,
+                    mesh.vertices as usize,
+                    mesh.instances as usize,
+                );
+            } else {
+                encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+            }
         }
         encoder.endEncoding();
         Ok(())
@@ -1149,15 +1203,18 @@ impl MetalRenderer {
                     (&capture.effect_pass).into(),
                     texture.pixelFormat(),
                     true,
+                    false,
                 )?;
                 let mut intermediates = Vec::with_capacity(capture.stages.len());
-                for stage in &capture.stages {
+                for (index, stage) in capture.stages.iter().enumerate() {
                     let format = canvas_stage_format(stage);
+                    let mesh = capture.mesh.filter(|mesh| mesh.stage == index);
                     intermediates.push(self.canvas_state.pipeline_for(
                         &device,
                         stage.into(),
                         format,
-                        false,
+                        mesh.is_some_and(|mesh| mesh.blend),
+                        mesh.is_some_and(|mesh| mesh.depth),
                     )?);
                 }
                 Ok((composite, intermediates))
@@ -1213,6 +1270,7 @@ impl MetalRenderer {
                             capture: original,
                             history: history.as_ref().map(|entry| &*entry.targets.previous),
                             shader_buffer: shader_buffer.as_deref(),
+                            mesh_depth_state: &self.canvas_state.mesh_depth_state,
                         };
                         let mut source = original;
                         let mut scratch =
@@ -1231,7 +1289,20 @@ impl MetalRenderer {
                                     .next()
                                     .context("missing Metal Canvas stage target")?
                             };
-                            encoder.draw(target, source, pipeline, &stage.uniforms, None)?;
+                            let mesh = capture.mesh.filter(|mesh| mesh.stage == index);
+                            let depth = mesh
+                                .filter(|mesh| mesh.depth)
+                                .map(|_| canvas_mesh_depth(&device, target))
+                                .transpose()?;
+                            encoder.draw(
+                                target,
+                                source,
+                                pipeline,
+                                &stage.uniforms,
+                                None,
+                                mesh,
+                                depth.as_deref(),
+                            )?;
                             source = target;
                         }
                         encoder.draw(
@@ -1245,6 +1316,8 @@ impl MetalRenderer {
                                 width: ex - sx,
                                 height: ey - sy,
                             }),
+                            None,
+                            None,
                         )?;
                         if let Some(entry) = history {
                             entry.clear_previous = false;
@@ -2742,6 +2815,119 @@ mod tests {
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+    }
+
+    #[test]
+    fn canvas_metal_draws_instanced_mesh_with_depth_and_blending() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasMeshDraw,
+            CanvasStageFormat,
+        };
+
+        let shader = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            struct Vertex {
+                float4 position [[position]];
+                float4 color;
+            };
+            vertex Vertex vs_main(uint id [[vertex_id]], uint instance [[instance_id]]) {
+                const float2 positions[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                float4 color = instance == 0 ? float4(.5f, 0, 0, .5f) : float4(0, 0, .5f, .5f);
+                return {float4(positions[id], instance == 0 ? .25f : .75f, 1), color};
+            }
+            fragment float4 fs_mesh(Vertex input [[stage_in]]) { return input.color; }
+            fragment float4 fs_main(float4 position [[position]],
+                texture2d<float, access::read> stage [[texture(0)]]) {
+                return stage.read(uint2(position.xy));
+            }
+        "#;
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let bounds = gpui::Bounds::new(
+            gpui::Point::default(),
+            gpui::size(gpui::ScaledPixels(8.), gpui::ScaledPixels(8.)),
+        );
+        let id = CanvasCaptureId(1);
+        for (depth, blend, expected) in [
+            (true, false, [128, 0, 0, 255]),
+            (false, false, [0, 0, 128, 255]),
+            (false, true, [64, 0, 128, 255]),
+        ] {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: gpui::green().into(),
+                ..Default::default()
+            });
+            scene
+                .end_canvas_capture_with_resource_plan(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages: vec![CanvasEffectStage {
+                            size: gpui::size(8, 8),
+                            format: CanvasStageFormat::Rgba16Float,
+                            shader_label: "Canvas instanced mesh".into(),
+                            metal_source: Some(shader.into()),
+                            wgsl_source: None,
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "fs_mesh".into(),
+                            uniforms: Vec::new(),
+                        }],
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas mesh composite".into(),
+                            metal_source: Some(shader.into()),
+                            wgsl_source: None,
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "fs_main".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                    CanvasEffectResources {
+                        mesh: Some(CanvasMeshDraw {
+                            stage: 0,
+                            vertices: 3,
+                            instances: 2,
+                            depth,
+                            blend,
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(
+                &scene,
+                gpui::size(gpui::DevicePixels(16), gpui::DevicePixels(8)),
+            )?;
+            assert!(
+                renderer.canvas_diagnostics().errors.is_empty(),
+                "{:?}",
+                renderer.canvas_diagnostics().errors,
+            );
+            assert_eq!(
+                image.get_pixel(4, 4).0,
+                expected,
+                "depth {depth} blend {blend}"
+            );
+            assert_eq!(image.get_pixel(10, 4).0, [0, 0, 0, 255]);
+        }
+        Ok(())
     }
 
     #[test]

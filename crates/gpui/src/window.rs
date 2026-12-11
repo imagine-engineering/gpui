@@ -5452,7 +5452,12 @@ impl Window {
         bounds: Bounds<Pixels>,
         paint_children: impl FnOnce(&mut Self) -> (R, Option<crate::CanvasEffectChain>),
     ) -> Result<R, &'static str> {
-        self.paint_canvas_chain(id, bounds, None, None, paint_children)
+        self.paint_canvas_chain(
+            id,
+            bounds,
+            crate::CanvasEffectResources::default(),
+            paint_children,
+        )
     }
 
     /// Paints a live child once and runs a filter chain with retained history.
@@ -5487,7 +5492,15 @@ impl Window {
         history: crate::CanvasFrameHistory,
         paint_children: impl FnOnce(&mut Self) -> (R, Option<crate::CanvasEffectChain>),
     ) -> Result<R, &'static str> {
-        self.paint_canvas_chain(id, bounds, Some(history), None, paint_children)
+        self.paint_canvas_chain(
+            id,
+            bounds,
+            crate::CanvasEffectResources {
+                history: Some(history),
+                ..Default::default()
+            },
+            paint_children,
+        )
     }
 
     /// Paints the child once and passes a read-only GPU buffer to the filter
@@ -5502,7 +5515,28 @@ impl Window {
         data: crate::CanvasShaderBuffer,
         paint_children: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, &'static str> {
-        self.paint_canvas_chain(id, bounds, None, Some(data), |window| {
+        self.paint_canvas_effect_chain_with_resources(
+            id,
+            bounds,
+            chain,
+            crate::CanvasEffectResources {
+                shader_buffer: Some(data),
+                ..Default::default()
+            },
+            paint_children,
+        )
+    }
+
+    /// Paints the child once and runs the filter chain with its optional GPU resources.
+    pub fn paint_canvas_effect_chain_with_resources<R>(
+        &mut self,
+        id: crate::CanvasCaptureId,
+        bounds: Bounds<Pixels>,
+        chain: crate::CanvasEffectChain,
+        resources: crate::CanvasEffectResources,
+        paint_children: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, &'static str> {
+        self.paint_canvas_chain(id, bounds, resources, |window| {
             (paint_children(window), Some(chain))
         })
     }
@@ -5511,8 +5545,7 @@ impl Window {
         &mut self,
         id: crate::CanvasCaptureId,
         bounds: Bounds<Pixels>,
-        history: Option<crate::CanvasFrameHistory>,
-        shader_buffer: Option<crate::CanvasShaderBuffer>,
+        resources: crate::CanvasEffectResources,
         paint_children: impl FnOnce(&mut Self) -> (R, Option<crate::CanvasEffectChain>),
     ) -> Result<R, &'static str> {
         self.invalidator.debug_assert_paint();
@@ -5530,7 +5563,9 @@ impl Window {
         chain.composite.bounds = scaled_bounds;
         chain.composite.content_mask = content_mask.clone();
 
-        if (!chain.stages.is_empty() || shader_buffer.is_some())
+        if (!chain.stages.is_empty()
+            || resources.shader_buffer.is_some()
+            || resources.mesh.is_some())
             && !matches!(
                 self.canvas_capabilities().backend,
                 crate::CanvasBackendKind::Metal
@@ -5540,16 +5575,17 @@ impl Window {
         {
             return Err("Canvas effect resources are unavailable on this renderer");
         }
-        self.next_frame.scene.end_canvas_capture_with_resources(
-            start_op,
-            id,
-            scaled_bounds,
-            content_mask,
-            scale_factor,
-            chain,
-            history,
-            shader_buffer,
-        )?;
+        self.next_frame
+            .scene
+            .end_canvas_capture_with_resource_plan(
+                start_op,
+                id,
+                scaled_bounds,
+                content_mask,
+                scale_factor,
+                chain,
+                resources,
+            )?;
         Ok(result)
     }
 
