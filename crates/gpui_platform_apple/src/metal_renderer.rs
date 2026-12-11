@@ -30,7 +30,7 @@ use objc2_metal::{
     MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
     MTLRenderPipelineState, MTLResourceOptions, MTLSamplerAddressMode, MTLSamplerDescriptor,
     MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLScissorRect, MTLStorageMode,
-    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport, MTLWinding,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use objc2_metal::{MTLOrigin, MTLRegion, MTLSize};
@@ -558,6 +558,9 @@ impl CanvasMetalEncoder<'_> {
             encoder.setScissorRect(scissor);
         }
         encoder.setRenderPipelineState(pipeline);
+        if mesh.is_some() {
+            encoder.setFrontFacingWinding(MTLWinding::CounterClockwise);
+        }
         if depth.is_some() {
             encoder.setDepthStencilState(Some(self.mesh_depth_state));
         }

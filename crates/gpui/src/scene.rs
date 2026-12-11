@@ -289,6 +289,7 @@ impl CanvasShaderBuffer {
 ///
 /// The shader supplies positions from its vertex and instance indices. The
 /// optional depth attachment uses the 0–1 range with smaller depths nearer.
+/// Counterclockwise triangles are front-facing on all Canvas mesh backends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CanvasMeshDraw {
     /// Intermediate stage to draw with this geometry instead of the fullscreen triangle.

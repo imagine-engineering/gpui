@@ -637,6 +637,7 @@ fn create_composite_states(
     let raster_desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
+        FrontCounterClockwise: true.into(),
         DepthClipEnable: true.into(),
         ScissorEnable: true.into(),
         ..Default::default()
