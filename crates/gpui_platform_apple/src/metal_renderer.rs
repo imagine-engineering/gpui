@@ -2,10 +2,10 @@ use crate::metal_atlas::MetalAtlas;
 use anyhow::{Context as _, Result};
 use block2::RcBlock;
 use gpui::{
-    AtlasTextureId, Bounds, CanvasCapabilities, CanvasCaptureRange, CanvasCaptureSampling,
-    CanvasEffectPass, CanvasEffectStage, CanvasFrameDiagnostics, CanvasStageFormat, ContentMask,
-    DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth,
-    quad_depth_scale, size,
+    AtlasTextureId, Bounds, CanvasCapabilities, CanvasCaptureId, CanvasCaptureRange,
+    CanvasCaptureSampling, CanvasEffectPass, CanvasEffectStage, CanvasFrameDiagnostics,
+    CanvasHistoryPair, CanvasStageFormat, ContentMask, DevicePixels, PaintSurface, PaintedPath,
+    PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -130,11 +130,53 @@ impl InstanceBufferPool {
     }
 }
 
+type CanvasMetalTexture = Retained<ProtocolObject<dyn MTLTexture>>;
+
+struct CanvasMetalHistory {
+    targets: CanvasHistoryPair<CanvasMetalTexture>,
+    clear_previous: bool,
+}
+
+fn canvas_stage_format(stage: &CanvasEffectStage) -> MTLPixelFormat {
+    match stage.format {
+        CanvasStageFormat::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
+        CanvasStageFormat::Rgba16Float => MTLPixelFormat::RGBA16Float,
+    }
+}
+
+fn canvas_stage_matches(
+    target: &ProtocolObject<dyn MTLTexture>,
+    stage: &CanvasEffectStage,
+) -> bool {
+    target.width() == stage.size.width as usize
+        && target.height() == stage.size.height as usize
+        && target.pixelFormat() == canvas_stage_format(stage)
+}
+
+fn canvas_stage_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    stage: &CanvasEffectStage,
+) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let desc = MTLTextureDescriptor::new();
+    desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+    desc.setStorageMode(MTLStorageMode::Private);
+    // SAFETY: Scene validation checked the complete stage extent.
+    unsafe {
+        desc.setWidth(stage.size.width as usize);
+        desc.setHeight(stage.size.height as usize);
+    }
+    desc.setPixelFormat(canvas_stage_format(stage));
+    device
+        .newTextureWithDescriptor(&desc)
+        .context("allocating a Canvas stage texture")
+}
+
 struct CanvasMetalState {
     pipelines: HashMap<u64, Retained<ProtocolObject<dyn MTLRenderPipelineState>>>,
     sampler: Retained<ProtocolObject<dyn MTLSamplerState>>,
     capture_targets: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
     stage_targets: Vec<Retained<ProtocolObject<dyn MTLTexture>>>,
+    histories: HashMap<CanvasCaptureId, CanvasMetalHistory>,
     diagnostics: CanvasFrameDiagnostics,
 }
 
@@ -154,6 +196,7 @@ impl CanvasMetalState {
             sampler,
             capture_targets: Vec::new(),
             stage_targets: Vec::new(),
+            histories: HashMap::new(),
             diagnostics: CanvasFrameDiagnostics::default(),
         })
     }
@@ -161,6 +204,7 @@ impl CanvasMetalState {
     fn release_targets(&mut self) {
         self.capture_targets.clear();
         self.stage_targets.clear();
+        self.histories.clear();
         self.diagnostics.active_captures = 0;
         self.diagnostics.live_targets = 0;
         self.diagnostics.capture_alloc_bytes = 0;
@@ -244,42 +288,62 @@ impl CanvasMetalState {
         device: &ProtocolObject<dyn MTLDevice>,
         stages: &[&CanvasEffectStage],
     ) -> Result<()> {
-        let formats = stages.iter().map(|stage| match stage.format {
-            CanvasStageFormat::Rgba8Unorm => MTLPixelFormat::RGBA8Unorm,
-            CanvasStageFormat::Rgba16Float => MTLPixelFormat::RGBA16Float,
-        });
         if self.stage_targets.len() != stages.len()
             || self
                 .stage_targets
                 .iter()
-                .zip(stages.iter().zip(formats.clone()))
-                .any(|(target, (stage, format))| {
-                    target.width() != stage.size.width as usize
-                        || target.height() != stage.size.height as usize
-                        || target.pixelFormat() != format
-                })
+                .zip(stages)
+                .any(|(target, stage)| !canvas_stage_matches(target, stage))
         {
             self.stage_targets.clear();
-            let desc = MTLTextureDescriptor::new();
-            desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
-            desc.setStorageMode(MTLStorageMode::Private);
             self.stage_targets = stages
                 .iter()
-                .zip(formats)
-                .map(|(stage, format)| {
-                    // SAFETY: Scene validation checked the complete stage extent.
-                    unsafe {
-                        desc.setWidth(stage.size.width as usize);
-                        desc.setHeight(stage.size.height as usize);
-                    }
-                    desc.setPixelFormat(format);
-                    device
-                        .newTextureWithDescriptor(&desc)
-                        .context("allocating a Canvas intermediate stage texture")
-                })
+                .map(|stage| canvas_stage_texture(device, stage))
                 .collect::<Result<Vec<_>>>()?;
         }
         self.diagnostics.live_targets += self.stage_targets.len();
+        Ok(())
+    }
+
+    fn ensure_histories(
+        &mut self,
+        device: &ProtocolObject<dyn MTLDevice>,
+        captures: &[CanvasCaptureRange],
+    ) -> Result<()> {
+        self.histories.retain(|id, _| {
+            captures
+                .iter()
+                .any(|capture| capture.id == *id && capture.history.is_some())
+        });
+        for capture in captures {
+            let Some(history) = capture.history else {
+                continue;
+            };
+            let stage = capture
+                .stages
+                .get(history.stage)
+                .context("locating Canvas history stage")?;
+            if let Some(entry) = self.histories.get_mut(&capture.id)
+                && entry.targets.accepts(history)
+                && canvas_stage_matches(&entry.targets.current, stage)
+            {
+                entry.targets.select_step(history.step);
+                continue;
+            }
+            self.histories.remove(&capture.id);
+            self.histories.insert(
+                capture.id,
+                CanvasMetalHistory {
+                    targets: CanvasHistoryPair::new(
+                        history,
+                        canvas_stage_texture(device, stage)?,
+                        canvas_stage_texture(device, stage)?,
+                    ),
+                    clear_previous: true,
+                },
+            );
+        }
+        self.diagnostics.live_targets += self.histories.len() * 2;
         Ok(())
     }
 
@@ -374,10 +438,34 @@ impl<'a> From<&'a CanvasEffectStage> for CanvasMetalShader<'a> {
     }
 }
 
+fn clear_canvas_history(
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    target: &ProtocolObject<dyn MTLTexture>,
+) -> Result<()> {
+    let descriptor = MTLRenderPassDescriptor::new();
+    // SAFETY: Color attachment zero exists on a new render pass descriptor.
+    let attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    attachment.setTexture(Some(target));
+    attachment.setLoadAction(MTLLoadAction::Clear);
+    attachment.setStoreAction(MTLStoreAction::Store);
+    attachment.setClearColor(MTLClearColor {
+        red: 0.,
+        green: 0.,
+        blue: 0.,
+        alpha: 0.,
+    });
+    commands
+        .renderCommandEncoderWithDescriptor(&descriptor)
+        .context("clearing the previous Canvas history")?
+        .endEncoding();
+    Ok(())
+}
+
 struct CanvasMetalEncoder<'a> {
     commands: &'a ProtocolObject<dyn MTLCommandBuffer>,
     sampler: &'a ProtocolObject<dyn MTLSamplerState>,
     capture: &'a ProtocolObject<dyn MTLTexture>,
+    history: Option<&'a ProtocolObject<dyn MTLTexture>>,
 }
 
 impl CanvasMetalEncoder<'_> {
@@ -430,6 +518,7 @@ impl CanvasMetalEncoder<'_> {
         unsafe {
             encoder.setFragmentTexture_atIndex(Some(input), 0);
             encoder.setFragmentTexture_atIndex(Some(self.capture), 1);
+            encoder.setFragmentTexture_atIndex(Some(self.history.unwrap_or(self.capture)), 2);
             encoder.setFragmentSamplerState_atIndex(Some(self.sampler), 0);
             let uniforms_ptr = ptr::NonNull::new_unchecked(uniforms.as_ptr() as *mut _);
             encoder.setFragmentBytes_length_atIndex(uniforms_ptr, uniforms.len(), 0);
@@ -918,17 +1007,18 @@ impl MetalRenderer {
         let sampling: Vec<_> = captures.iter().map(|capture| capture.sampling).collect();
         let stages: Vec<_> = captures
             .iter()
-            .flat_map(|capture| &capture.stages)
+            .flat_map(CanvasCaptureRange::scratch_stages)
             .collect();
-        let stage_bytes = stages
+        let stage_bytes = captures
             .iter()
-            .try_fold(0_usize, |total, stage| {
-                total.checked_add(stage.texture_bytes()?)
+            .try_fold(0_usize, |total, capture| {
+                total.checked_add(capture.stage_texture_bytes()?)
             })
             .context("calculating Canvas stage texel payload")?;
         self.canvas_state
             .ensure_targets(&device, &sampling, tex_w, tex_h, stage_bytes)?;
         self.canvas_state.ensure_stage_targets(&device, &stages)?;
+        self.canvas_state.ensure_histories(&device, &captures)?;
         self.canvas_state.diagnostics.active_captures = captures.len();
         self.canvas_state.diagnostics.readback_count = 0;
         self.canvas_state.diagnostics.errors.clear();
@@ -1046,7 +1136,8 @@ impl MetalRenderer {
                 )?;
             }
 
-            let stage_end = stages_used + capture.stages.len();
+            let stage_end =
+                stages_used + capture.stages.len() - usize::from(capture.history.is_some());
             let pipelines = (|| -> Result<_> {
                 let composite = self.canvas_state.pipeline_for(
                     &device,
@@ -1055,8 +1146,8 @@ impl MetalRenderer {
                     true,
                 )?;
                 let mut intermediates = Vec::with_capacity(capture.stages.len());
-                for (index, stage) in capture.stages.iter().enumerate() {
-                    let format = self.canvas_state.stage_targets[stages_used + index].pixelFormat();
+                for stage in &capture.stages {
+                    let format = canvas_stage_format(stage);
                     intermediates.push(self.canvas_state.pipeline_for(
                         &device,
                         stage.into(),
@@ -1087,19 +1178,36 @@ impl MetalRenderer {
                         .ceil()
                         .clamp(0.0, tex_h as f32) as usize;
                     if ex > sx && ey > sy {
+                        let history = self.canvas_state.histories.get_mut(&capture.id);
+                        if let Some(entry) = history.as_ref()
+                            && entry.clear_previous
+                        {
+                            clear_canvas_history(&command_buffer, &entry.targets.previous)?;
+                        }
                         let original = &*self.canvas_state.capture_targets[idx];
                         let encoder = CanvasMetalEncoder {
                             commands: &command_buffer,
                             sampler: &self.canvas_state.sampler,
                             capture: original,
+                            history: history.as_ref().map(|entry| &*entry.targets.previous),
                         };
                         let mut source = original;
-                        for ((stage, pipeline), target) in capture
-                            .stages
-                            .iter()
-                            .zip(intermediates.iter())
-                            .zip(&self.canvas_state.stage_targets[stages_used..stage_end])
+                        let mut scratch =
+                            self.canvas_state.stage_targets[stages_used..stage_end].iter();
+                        for (index, (stage, pipeline)) in
+                            capture.stages.iter().zip(&intermediates).enumerate()
                         {
+                            let target = if capture.is_history_stage(index) {
+                                &history
+                                    .as_ref()
+                                    .context("missing Metal Canvas history target")?
+                                    .targets
+                                    .current
+                            } else {
+                                scratch
+                                    .next()
+                                    .context("missing Metal Canvas stage target")?
+                            };
                             encoder.draw(target, source, pipeline, &stage.uniforms, None)?;
                             source = target;
                         }
@@ -1115,6 +1223,10 @@ impl MetalRenderer {
                                 height: ey - sy,
                             }),
                         )?;
+                        if let Some(entry) = history {
+                            entry.clear_previous = false;
+                            entry.targets.mark_rendered();
+                        }
                     }
                 }
                 Err(error) => self
@@ -2886,6 +2998,128 @@ mod tests {
         assert_eq!(renderer.canvas_diagnostics().errors.len(), 1);
         renderer.render_scene_to_image(&Scene::default(), viewport)?;
         assert_eq!(renderer.canvas_diagnostics().live_targets, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_metal_history_advances_once_per_step_and_releases_on_absence() -> Result<()> {
+        let shader = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 vs_main(uint id [[vertex_id]]) {
+                const float2 positions[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(positions[id], 0, 1);
+            }
+            fragment float4 accumulate(texture2d<float> history [[texture(2)]]) {
+                return float4(history.read(uint2(0)).r + 0.25, 0.0, 0.0, 1.0);
+            }
+            fragment float4 composite(texture2d<float> filtered [[texture(0)]]) {
+                return filtered.read(uint2(0));
+            }
+        "#;
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(8.), ScaledPixels(8.)),
+        };
+        let viewport = size(DevicePixels(16), DevicePixels(8));
+        let id = CanvasCaptureId(9);
+        let scene = |generation, step, stage_size, entry| {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: gpui::green().into(),
+                ..Default::default()
+            });
+            scene
+                .end_canvas_capture_with_history(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    gpui::CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages: vec![CanvasEffectStage {
+                            size: size(stage_size, stage_size),
+                            format: CanvasStageFormat::Rgba16Float,
+                            shader_label: "accumulate".into(),
+                            metal_source: Some(shader.into()),
+                            wgsl_source: None,
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: entry,
+                            uniforms: Vec::new(),
+                        }],
+                        composite: CanvasEffectPass {
+                            id: gpui::CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "history composite".into(),
+                            metal_source: Some(shader.into()),
+                            wgsl_source: None,
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "composite".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                    Some(gpui::CanvasFrameHistory {
+                        stage: 0,
+                        generation,
+                        step,
+                    }),
+                )
+                .unwrap();
+            scene.finish();
+            scene
+        };
+
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        for (generation, step, stage_size, red) in [
+            (1, 0, 4, 64),
+            (1, 0, 4, 64),
+            (1, 1, 4, 128),
+            (1, 2, 4, 191),
+            (2, 2, 4, 64),
+            (2, 3, 4, 128),
+            (2, 3, 2, 64),
+            (2, 0, 2, 64),
+        ] {
+            let image = renderer.render_scene_to_image(
+                &scene(generation, step, stage_size, "accumulate".into()),
+                viewport,
+            )?;
+            assert_eq!(
+                image.get_pixel(4, 4).0,
+                [red, 0, 0, 255],
+                "generation {generation} step {step}"
+            );
+            assert_eq!(image.get_pixel(10, 4).0, [0, 0, 0, 255]);
+            let diagnostics = renderer.canvas_diagnostics();
+            assert!(diagnostics.errors.is_empty());
+            assert_eq!(diagnostics.live_targets, 3);
+            assert_eq!(
+                diagnostics.capture_alloc_bytes,
+                16 * 8 * 4 + (stage_size as usize).pow(2) * 8 * 2
+            );
+        }
+        let fallback =
+            renderer.render_scene_to_image(&scene(2, 1, 2, "missing".into()), viewport)?;
+        assert_eq!(fallback.get_pixel(4, 4).0, [0, 128, 0, 255]);
+        let after_failure =
+            renderer.render_scene_to_image(&scene(2, 2, 2, "accumulate".into()), viewport)?;
+        assert_eq!(after_failure.get_pixel(4, 4).0, [128, 0, 0, 255]);
+
+        renderer.render_scene_to_image(&Scene::default(), viewport)?;
+        assert_eq!(renderer.canvas_diagnostics().live_targets, 0);
+        let remount =
+            renderer.render_scene_to_image(&scene(2, 2, 2, "accumulate".into()), viewport)?;
+        assert_eq!(remount.get_pixel(4, 4).0, [64, 0, 0, 255]);
         Ok(())
     }
 

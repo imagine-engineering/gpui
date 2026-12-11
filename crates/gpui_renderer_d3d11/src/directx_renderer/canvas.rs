@@ -1,8 +1,8 @@
 use super::{DirectXRendererDevices, RENDER_TARGET_FORMAT, update_buffer};
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
-    CanvasCapabilities, CanvasCaptureRange, CanvasCaptureSampling, CanvasEffectPass,
-    CanvasEffectStage, CanvasStageFormat, SharedString,
+    CanvasCapabilities, CanvasCaptureId, CanvasCaptureRange, CanvasCaptureSampling,
+    CanvasEffectPass, CanvasEffectStage, CanvasHistoryPair, CanvasStageFormat, SharedString,
 };
 use std::{collections::HashMap, ffi::CString, slice};
 use windows::{
@@ -49,10 +49,16 @@ struct CanvasPipeline {
     fragment: ID3D11PixelShader,
 }
 
+struct CanvasDirectXHistory {
+    targets: CanvasHistoryPair<CanvasTarget>,
+    clear_previous: bool,
+}
+
 #[derive(Default)]
 pub(super) struct CanvasDirectXState {
     target: Option<CanvasTarget>,
     stages: Vec<CanvasTarget>,
+    histories: HashMap<CanvasCaptureId, CanvasDirectXHistory>,
     pipelines: HashMap<(SharedString, SharedString, SharedString), Result<CanvasPipeline, String>>,
     composite: Option<(ID3D11BlendState, ID3D11RasterizerState)>,
     uniform_buffer: Option<(ID3D11Buffer, Vec<u8>)>,
@@ -62,6 +68,7 @@ impl CanvasDirectXState {
     pub(super) fn release_target(&mut self) {
         self.target = None;
         self.stages.clear();
+        self.histories.clear();
     }
 
     pub(super) fn prepare_targets(
@@ -70,14 +77,14 @@ impl CanvasDirectXState {
         width: u32,
         height: u32,
         sampling: CanvasCaptureSampling,
-        stages: &[&CanvasEffectStage],
+        captures: &[CanvasCaptureRange],
     ) -> Result<ID3D11RenderTargetView> {
         let limits = CanvasCapabilities::directx_default();
         let total_bytes = sampling
             .texture_bytes(width, height, 4)
             .and_then(|capture_bytes| {
-                stages.iter().try_fold(capture_bytes, |total, stage| {
-                    total.checked_add(stage.texture_bytes()?)
+                captures.iter().try_fold(capture_bytes, |total, capture| {
+                    total.checked_add(capture.stage_texture_bytes()?)
                 })
             });
         ensure!(
@@ -107,25 +114,55 @@ impl CanvasDirectXState {
                 RENDER_TARGET_FORMAT,
             )?);
         }
+        let stages: Vec<_> = captures
+            .iter()
+            .flat_map(CanvasCaptureRange::scratch_stages)
+            .collect();
         if self.stages.len() != stages.len()
-            || self.stages.iter().zip(stages).any(|(target, stage)| {
-                target.dimensions != (stage.size.width, stage.size.height)
-                    || target.format != stage_format(stage)
-            })
+            || self
+                .stages
+                .iter()
+                .zip(&stages)
+                .any(|(target, stage)| !stage_target_matches(target, stage))
         {
             self.stages.clear();
             self.stages = stages
                 .iter()
-                .map(|stage| {
-                    create_target(
-                        device,
-                        stage.size.width,
-                        stage.size.height,
-                        1,
-                        stage_format(stage),
-                    )
-                })
+                .map(|stage| create_stage_target(device, stage))
                 .collect::<Result<_>>()?;
+        }
+        self.histories.retain(|id, _| {
+            captures
+                .iter()
+                .any(|capture| capture.id == *id && capture.history.is_some())
+        });
+        for capture in captures {
+            let Some(history) = capture.history else {
+                continue;
+            };
+            let stage = capture
+                .stages
+                .get(history.stage)
+                .context("missing Direct3D Canvas history stage")?;
+            if let Some(entry) = self.histories.get_mut(&capture.id)
+                && entry.targets.accepts(history)
+                && stage_target_matches(&entry.targets.current, stage)
+            {
+                entry.targets.select_step(history.step);
+                continue;
+            }
+            self.histories.remove(&capture.id);
+            self.histories.insert(
+                capture.id,
+                CanvasDirectXHistory {
+                    targets: CanvasHistoryPair::new(
+                        history,
+                        create_stage_target(device, stage)?,
+                        create_stage_target(device, stage)?,
+                    ),
+                    clear_previous: true,
+                },
+            );
         }
         Ok(self
             .target
@@ -209,9 +246,36 @@ impl CanvasDirectXState {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let targets = self.stages[stage_offset..stage_offset + capture.stages.len()].to_vec();
+        let scratch_count = capture.stages.len() - usize::from(capture.history.is_some());
+        let targets = self.stages[stage_offset..stage_offset + scratch_count].to_vec();
+        let mut scratch = targets.iter();
+        let history = self.histories.get(&capture.id).map(|entry| {
+            if entry.clear_previous {
+                // SAFETY: The target belongs to this device and no stage has bound it for sampling.
+                unsafe {
+                    devices
+                        .device_context
+                        .ClearRenderTargetView(&entry.targets.previous.render, &[0.; 4]);
+                }
+            }
+            (
+                entry.targets.previous.sample.clone(),
+                entry.targets.current.clone(),
+            )
+        });
+        let history_input = history.as_ref().map_or(&original, |(sample, _)| sample);
         let mut source = original.clone();
-        for ((stage, pipeline), target) in capture.stages.iter().zip(&intermediate).zip(&targets) {
+        for (index, (stage, pipeline)) in capture.stages.iter().zip(&intermediate).enumerate() {
+            let target = if capture.is_history_stage(index) {
+                &history
+                    .as_ref()
+                    .context("missing Direct3D Canvas history output")?
+                    .1
+            } else {
+                scratch
+                    .next()
+                    .context("missing Direct3D Canvas scratch output")?
+            };
             self.draw(
                 devices,
                 CanvasDraw {
@@ -220,7 +284,7 @@ impl CanvasDirectXState {
                     clip: None,
                     pipeline,
                     uniforms: &stage.uniforms,
-                    textures: [&source, &original],
+                    textures: [&source, &original, history_input],
                     sampler,
                 },
             )?;
@@ -234,10 +298,15 @@ impl CanvasDirectXState {
                 clip: Some(clip),
                 pipeline: &composite,
                 uniforms: &pass.uniforms,
-                textures: [&source, &original],
+                textures: [&source, &original, history_input],
                 sampler,
             },
-        )
+        )?;
+        if let Some(entry) = self.histories.get_mut(&capture.id) {
+            entry.clear_previous = false;
+            entry.targets.mark_rendered();
+        }
+        Ok(())
     }
 
     fn draw(&mut self, devices: &DirectXRendererDevices, draw: CanvasDraw<'_>) -> Result<()> {
@@ -315,7 +384,7 @@ impl CanvasDirectXState {
                 .PSSetShaderResources(0, Some(&draw.textures.map(|texture| Some(texture.clone()))));
             context.Draw(3, 0);
             // A stage output can be bound as an input by the next draw.
-            context.PSSetShaderResources(0, Some(&[None, None]));
+            context.PSSetShaderResources(0, Some(&[None, None, None]));
             context.RSSetState(rasterizer_state.as_ref());
         }
         Ok(())
@@ -328,7 +397,7 @@ struct CanvasDraw<'a> {
     clip: Option<RECT>,
     pipeline: &'a CanvasPipeline,
     uniforms: &'a [u8],
-    textures: [&'a ID3D11ShaderResourceView; 2],
+    textures: [&'a ID3D11ShaderResourceView; 3],
     sampler: Option<&'a ID3D11SamplerState>,
 }
 
@@ -337,6 +406,21 @@ fn stage_format(stage: &CanvasEffectStage) -> DXGI_FORMAT {
         CanvasStageFormat::Rgba8Unorm => DXGI_FORMAT_R8G8B8A8_UNORM,
         CanvasStageFormat::Rgba16Float => DXGI_FORMAT_R16G16B16A16_FLOAT,
     }
+}
+
+fn stage_target_matches(target: &CanvasTarget, stage: &CanvasEffectStage) -> bool {
+    target.dimensions == (stage.size.width, stage.size.height)
+        && target.format == stage_format(stage)
+}
+
+fn create_stage_target(device: &ID3D11Device, stage: &CanvasEffectStage) -> Result<CanvasTarget> {
+    create_target(
+        device,
+        stage.size.width,
+        stage.size.height,
+        1,
+        stage_format(stage),
+    )
 }
 
 fn create_target(

@@ -507,6 +507,117 @@ mod tests {
     }
 
     #[test]
+    fn canvas_d3d11_history_advances_once_per_step_and_resets_on_absence() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectId, CanvasEffectPass,
+            CanvasEffectStage, CanvasStageFormat,
+        };
+
+        let shader = r#"
+            Texture2D<float4> filtered : register(t0);
+            Texture2D<float4> history : register(t2);
+            float4 vs_main(uint id : SV_VertexID) : SV_Position {
+                const float2 points[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(points[id], 0, 1);
+            }
+            float4 accumulate() : SV_Target {
+                return float4(history.Load(int3(0, 0, 0)).r + 0.25, 0, 0, 1);
+            }
+            float4 composite() : SV_Target {
+                return filtered.Load(int3(0, 0, 0));
+            }
+        "#;
+        let child = solid_quad(0., 0., 8., 8., gpui::green());
+        let bounds = child.bounds;
+        let viewport = device_size(16, 8);
+        let id = CanvasCaptureId(9);
+        let scene = |generation, step, stage_size, entry| {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(child);
+            scene
+                .end_canvas_capture_with_history(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    gpui::CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages: vec![CanvasEffectStage {
+                            size: gpui::size(stage_size, stage_size),
+                            format: CanvasStageFormat::Rgba16Float,
+                            shader_label: "accumulate".into(),
+                            metal_source: None,
+                            wgsl_source: None,
+                            hlsl_source: Some(shader.into()),
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: entry,
+                            uniforms: Vec::new(),
+                        }],
+                        composite: CanvasEffectPass {
+                            id: gpui::CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "history composite".into(),
+                            metal_source: None,
+                            wgsl_source: None,
+                            hlsl_source: Some(shader.into()),
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "composite".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                    Some(gpui::CanvasFrameHistory {
+                        stage: 0,
+                        generation,
+                        step,
+                    }),
+                )
+                .unwrap();
+            scene.finish();
+            scene
+        };
+
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        for (generation, step, stage_size, red) in [
+            (1, 0, 4, 64),
+            (1, 0, 4, 64),
+            (1, 1, 4, 128),
+            (1, 2, 4, 191),
+            (2, 2, 4, 64),
+            (2, 3, 4, 128),
+            (2, 3, 2, 64),
+            (2, 0, 2, 64),
+        ] {
+            let image = renderer.render_scene_to_image(
+                &scene(generation, step, stage_size, "accumulate".into()),
+                viewport,
+            )?;
+            assert_eq!(
+                image.get_pixel(4, 4).0,
+                [red, 0, 0, 255],
+                "generation {generation} step {step}"
+            );
+            assert_eq!(image.get_pixel(10, 4).0, [0, 0, 0, 255]);
+        }
+        let fallback =
+            renderer.render_scene_to_image(&scene(2, 1, 2, "missing".into()), viewport)?;
+        assert_eq!(fallback.get_pixel(4, 4).0, [0, 128, 0, 255]);
+        let after_failure =
+            renderer.render_scene_to_image(&scene(2, 2, 2, "accumulate".into()), viewport)?;
+        assert_eq!(after_failure.get_pixel(4, 4).0, [128, 0, 0, 255]);
+
+        renderer.render_scene_to_image(&Scene::default(), viewport)?;
+        let remount =
+            renderer.render_scene_to_image(&scene(2, 2, 2, "accumulate".into()), viewport)?;
+        assert_eq!(remount.get_pixel(4, 4).0, [64, 0, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
     fn canvas_samples_a_generated_capture_level() -> Result<()> {
         use gpui::{CanvasCaptureId, CanvasCaptureSampling, CanvasEffectId, CanvasEffectPass};
 

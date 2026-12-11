@@ -540,13 +540,13 @@ impl D3D11Renderer {
         } else {
             CanvasCaptureSampling::Base
         };
-        let stages: Vec<_> = scene
-            .canvas_captures()
-            .iter()
-            .flat_map(|capture| &capture.stages)
-            .collect();
-        let capture_target =
-            canvas.prepare_targets(&devices.device, self.width, self.height, sampling, &stages)?;
+        let capture_target = canvas.prepare_targets(
+            &devices.device,
+            self.width,
+            self.height,
+            sampling,
+            scene.canvas_captures(),
+        )?;
         let mut stage_offset = 0;
         let mut cursor = 0;
         let mut clear_color = Some(clear_color);
@@ -583,7 +583,7 @@ impl D3D11Renderer {
                 }
             }
             cursor = range.end;
-            stage_offset += capture.stages.len();
+            stage_offset += capture.stages.len() - usize::from(capture.history.is_some());
         }
 
         if cursor < scene.paint_operation_count() {

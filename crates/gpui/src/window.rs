@@ -5452,6 +5452,35 @@ impl Window {
         bounds: Bounds<Pixels>,
         paint_children: impl FnOnce(&mut Self) -> (R, Option<crate::CanvasEffectChain>),
     ) -> Result<R, &'static str> {
+        self.paint_canvas_chain(id, bounds, None, paint_children)
+    }
+
+    /// Paints a live child once and runs a filter chain with retained history.
+    ///
+    /// Stages and the composite sample the previous result at texture index 2 on
+    /// Metal and Direct3D 11 or at group 0 binding 4 on native WGPU. History resets
+    /// with its generation, stage, size, or format, when the step decreases,
+    /// when the capture is absent from a frame, or when GPU targets are rebuilt.
+    pub fn paint_canvas_effect_chain_with_history<R>(
+        &mut self,
+        id: crate::CanvasCaptureId,
+        bounds: Bounds<Pixels>,
+        chain: crate::CanvasEffectChain,
+        history: crate::CanvasFrameHistory,
+        paint_children: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, &'static str> {
+        self.paint_canvas_chain(id, bounds, Some(history), |window| {
+            (paint_children(window), Some(chain))
+        })
+    }
+
+    fn paint_canvas_chain<R>(
+        &mut self,
+        id: crate::CanvasCaptureId,
+        bounds: Bounds<Pixels>,
+        history: Option<crate::CanvasFrameHistory>,
+        paint_children: impl FnOnce(&mut Self) -> (R, Option<crate::CanvasEffectChain>),
+    ) -> Result<R, &'static str> {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
@@ -5477,13 +5506,14 @@ impl Window {
         {
             return Err("Canvas intermediate stages are unavailable on this renderer");
         }
-        self.next_frame.scene.end_canvas_capture_with_chain(
+        self.next_frame.scene.end_canvas_capture_with_history(
             start_op,
             id,
             scaled_bounds,
             content_mask,
             scale_factor,
             chain,
+            history,
         )?;
         Ok(result)
     }

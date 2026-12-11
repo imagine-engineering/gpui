@@ -197,8 +197,10 @@ impl CanvasStageFormat {
 /// composite sample the preceding output as their first input. The live
 /// capture is also available as the second input throughout the chain.
 /// Metal and Direct3D 11 bind the inputs at texture indices 0 and 1. WGPU binds them at
-/// group 0 bindings 1 and 3. The sampler and uniforms use the existing Canvas ABI.
-/// Intermediate outputs are written without blending. The composite uses
+/// group 0 bindings 1 and 3. A retained history binds the previous step at
+/// texture index 2 on Metal and Direct3D 11 or group 0 binding 4 on native WGPU.
+/// The sampler and uniforms use the existing Canvas ABI. Intermediate outputs
+/// are written without blending. The composite uses
 /// the premultiplied source-over ABI of [`CanvasEffectPass`].
 #[derive(Clone, Debug)]
 pub struct CanvasEffectStage {
@@ -242,6 +244,18 @@ pub struct CanvasEffectChain {
     pub composite: CanvasEffectPass,
 }
 
+/// Retains the result of one Canvas filter stage between simulation steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CanvasFrameHistory {
+    /// Index of the intermediate stage whose output is retained.
+    pub stage: usize,
+    /// Starts a transparent history when changed. Use it for effect resource resets.
+    pub generation: u64,
+    /// Advances history when increased. Repainting the same step reads the same prior result.
+    /// A lower step starts a new transparent history.
+    pub step: u64,
+}
+
 /// Recorded subtree operation range captured offscreen and composited through an effect pass.
 #[derive(Clone, Debug)]
 pub struct CanvasCaptureRange {
@@ -261,6 +275,79 @@ pub struct CanvasCaptureRange {
     pub sampling: CanvasCaptureSampling,
     /// Ordered intermediate writes before the composite samples the final stage.
     pub stages: Vec<CanvasEffectStage>,
+    /// Optional retained stage output from the previous simulation step.
+    pub history: Option<CanvasFrameHistory>,
+}
+
+impl CanvasCaptureRange {
+    /// Whether this stage writes the retained current result.
+    pub fn is_history_stage(&self, index: usize) -> bool {
+        self.history.is_some_and(|history| history.stage == index)
+    }
+
+    /// The stages that can reuse transient scratch targets.
+    pub fn scratch_stages(&self) -> impl Iterator<Item = &CanvasEffectStage> {
+        self.stages
+            .iter()
+            .enumerate()
+            .filter_map(|(index, stage)| (!self.is_history_stage(index)).then_some(stage))
+    }
+
+    /// Texel bytes for scratch stages and both targets of a retained history pair.
+    pub fn stage_texture_bytes(&self) -> Option<usize> {
+        self.stages
+            .iter()
+            .enumerate()
+            .try_fold(0_usize, |total, (index, stage)| {
+                let count = if self.is_history_stage(index) { 2 } else { 1 };
+                total.checked_add(stage.texture_bytes()?.checked_mul(count)?)
+            })
+    }
+}
+
+/// Renderer storage for a retained history, independent of GPU resource types.
+pub struct CanvasHistoryPair<T> {
+    descriptor: CanvasFrameHistory,
+    /// Input from the last successfully completed simulation step.
+    pub previous: T,
+    /// Output for the current simulation step.
+    pub current: T,
+    current_valid: bool,
+}
+
+impl<T> CanvasHistoryPair<T> {
+    /// Starts a new history. The renderer initializes `previous` to transparent.
+    pub fn new(descriptor: CanvasFrameHistory, previous: T, current: T) -> Self {
+        Self {
+            descriptor,
+            previous,
+            current,
+            current_valid: false,
+        }
+    }
+
+    /// Whether this history can accept the next plan if its texture still matches.
+    pub fn accepts(&self, next: CanvasFrameHistory) -> bool {
+        self.descriptor.stage == next.stage
+            && self.descriptor.generation == next.generation
+            && self.descriptor.step <= next.step
+    }
+
+    /// Selects a monotonic step after the renderer checks [`Self::accepts`].
+    pub fn select_step(&mut self, step: u64) {
+        if self.descriptor.step != step {
+            if self.current_valid {
+                std::mem::swap(&mut self.previous, &mut self.current);
+                self.current_valid = false;
+            }
+            self.descriptor.step = step;
+        }
+    }
+
+    /// Records a successful render into the current result.
+    pub fn mark_rendered(&mut self) {
+        self.current_valid = true;
+    }
 }
 
 /// Sampling levels for the texture containing a Canvas subtree.
@@ -418,6 +505,29 @@ impl Scene {
         scale_factor: f32,
         chain: CanvasEffectChain,
     ) -> Result<(), &'static str> {
+        self.end_canvas_capture_with_history(
+            start_op,
+            id,
+            bounds,
+            content_mask,
+            scale_factor,
+            chain,
+            None,
+        )
+    }
+
+    /// Registers an ordered filter chain that reads a previous intermediate output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn end_canvas_capture_with_history(
+        &mut self,
+        start_op: usize,
+        id: CanvasCaptureId,
+        bounds: Bounds<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
+        scale_factor: f32,
+        chain: CanvasEffectChain,
+        history: Option<CanvasFrameHistory>,
+    ) -> Result<(), &'static str> {
         self.register_canvas_capture(CanvasCaptureRange {
             id,
             bounds,
@@ -427,6 +537,7 @@ impl Scene {
             effect_pass: chain.composite,
             sampling: chain.sampling,
             stages: chain.stages,
+            history,
         })
     }
 
@@ -463,6 +574,13 @@ impl Scene {
             if stage.uniforms.len() > 4096 {
                 return Err("canvas stage uniforms exceed 4096 bytes");
             }
+            bytes = bytes.and_then(|total| total.checked_add(stage.texture_bytes()?));
+        }
+        if let Some(history) = capture.history {
+            let stage = capture
+                .stages
+                .get(history.stage)
+                .ok_or("invalid Canvas history stage")?;
             bytes = bytes.and_then(|total| total.checked_add(stage.texture_bytes()?));
         }
         if !bytes.is_some_and(|bytes| bytes <= caps.max_capture_bytes) {
@@ -1856,6 +1974,81 @@ mod tests {
         let subscene = next.build_subscene(0..1);
         assert_eq!(subscene.quads[0].bounds, bounds);
         assert!(subscene.canvas_captures().is_empty());
+    }
+
+    #[test]
+    fn canvas_history_validates_the_stage_and_two_target_budget_and_survives_replay() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        let bounds = square(0.);
+        let mask = ContentMask { bounds };
+        let id = CanvasCaptureId(44);
+        let mut chain = CanvasEffectChain {
+            sampling: CanvasCaptureSampling::Base,
+            stages: vec![CanvasEffectStage {
+                size: size(3000, 2000),
+                format: CanvasStageFormat::Rgba16Float,
+                shader_label: "history".into(),
+                metal_source: None,
+                wgsl_source: None,
+                hlsl_source: None,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "fs_main".into(),
+                uniforms: Vec::new(),
+            }],
+            composite: CanvasEffectPass {
+                id: CanvasEffectId(id.0),
+                capture_id: id,
+                bounds,
+                content_mask: mask.clone(),
+                shader_label: "composite".into(),
+                metal_source: None,
+                wgsl_source: None,
+                hlsl_source: None,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "fs_main".into(),
+                uniforms: Vec::new(),
+                transparent_overlay: true,
+            },
+        };
+        let register = |scene: &mut Scene, chain, stage| {
+            scene.end_canvas_capture_with_history(
+                0,
+                id,
+                bounds,
+                mask.clone(),
+                1.,
+                chain,
+                Some(CanvasFrameHistory {
+                    stage,
+                    generation: 3,
+                    step: 9,
+                }),
+            )
+        };
+        assert_eq!(
+            register(&mut scene, chain.clone(), 1),
+            Err("invalid Canvas history stage")
+        );
+        assert_eq!(
+            register(&mut scene, chain.clone(), 0),
+            Err("canvas capture allocation exceeds backend byte budget")
+        );
+        assert!(scene.canvas_captures().is_empty());
+        chain.stages[0].size = size(8, 8);
+        register(&mut scene, chain, 0).unwrap();
+        scene.finish();
+
+        let mut replay = Scene::default();
+        replay.replay(0..scene.len(), &scene);
+        assert_eq!(
+            replay.canvas_captures()[0].history,
+            Some(CanvasFrameHistory {
+                stage: 0,
+                generation: 3,
+                step: 9
+            })
+        );
     }
 
     #[test]
