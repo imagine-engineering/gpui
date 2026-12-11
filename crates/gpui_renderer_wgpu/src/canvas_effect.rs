@@ -180,6 +180,16 @@ fn canvas_bind_group_layout(device: &wgpu::Device, with_buffer: bool) -> wgpu::B
             count: None,
         },
         wgpu::BindGroupLayoutEntry {
+            binding: 7,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
             binding: 5,
             visibility,
             ty: wgpu::BindingType::Buffer {
@@ -509,7 +519,7 @@ struct CanvasEncoder<'a> {
     sampler: &'a wgpu::Sampler,
     capture: &'a wgpu::TextureView,
     history: Option<&'a wgpu::TextureView>,
-    auxiliary: Option<&'a wgpu::TextureView>,
+    inputs: [Option<&'a wgpu::TextureView>; 2],
     shader_buffer: Option<&'a wgpu::Buffer>,
 }
 
@@ -559,7 +569,13 @@ impl CanvasEncoder<'_> {
             wgpu::BindGroupEntry {
                 binding: 6,
                 resource: wgpu::BindingResource::TextureView(
-                    self.auxiliary.unwrap_or(self.capture),
+                    self.inputs[0].unwrap_or(self.capture),
+                ),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(
+                    self.inputs[1].unwrap_or(self.capture),
                 ),
             },
             wgpu::BindGroupEntry {
@@ -815,10 +831,11 @@ impl WgpuRendererCore {
                 sampler: &sampler,
                 capture: sampled,
                 history: history.map(|pair| &pair.previous.levels[0]),
-                auxiliary: None,
+                inputs: [None; 2],
                 shader_buffer: shader_buffer.as_ref(),
             };
             let mut source = sampled;
+            let mut outputs = Vec::with_capacity(capture.stages.len());
             for (index, (stage, pipeline)) in capture.stages.iter().zip(&intermediate).enumerate() {
                 let target = if capture.is_history_stage(index) {
                     history
@@ -848,6 +865,9 @@ impl WgpuRendererCore {
                     });
                     texture.create_view(&wgpu::TextureViewDescriptor::default())
                 });
+                draw.inputs = capture
+                    .inputs_for_pass(index)
+                    .map(|stage| stage.and_then(|index| outputs.get(index).copied()));
                 draw.draw(
                     &mut encoder,
                     &target.levels[0],
@@ -862,11 +882,12 @@ impl WgpuRendererCore {
                     let mip_pipeline = &stage_mip_pipelines[&target.texture.format()];
                     encode_mipmaps(&device, &mut encoder, mip_pipeline, &sampler, target);
                 }
-                if capture.auxiliary_stage == Some(index) {
-                    draw.auxiliary = Some(&target.sample_view);
-                }
                 source = &target.sample_view;
+                outputs.push(source);
             }
+            draw.inputs = capture
+                .inputs_for_pass(capture.stages.len())
+                .map(|stage| stage.and_then(|index| outputs.get(index).copied()));
             draw.draw(
                 &mut encoder,
                 frame_view,
@@ -1117,7 +1138,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_wgpu_samples_an_earlier_auxiliary_output() -> Result<()> {
+    fn canvas_wgpu_routes_earlier_outputs_to_later_passes() -> Result<()> {
         use gpui::{
             CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
             CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasStageFormat,
@@ -1126,6 +1147,7 @@ mod tests {
             @group(0) @binding(1) var previous: texture_2d<f32>;
             @group(0) @binding(3) var original: texture_2d<f32>;
             @group(0) @binding(6) var auxiliary: texture_2d<f32>;
+            @group(0) @binding(7) var detail: texture_2d<f32>;
             @vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
                 let positions = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
                 return vec4f(positions[index], 0, 1);
@@ -1138,6 +1160,15 @@ mod tests {
                 return vec4f(textureLoad(auxiliary, vec2i(0), 0).r,
                              textureLoad(original, vec2i(0), 0).g,
                              textureLoad(previous, vec2i(0), 0).b, 1);
+            }
+            @fragment fn third() -> @location(0) vec4f {
+                return vec4f(0, textureLoad(auxiliary, vec2i(0), 0).r *
+                                textureLoad(detail, vec2i(0), 0).b, 0, 1);
+            }
+            @fragment fn composite_graph() -> @location(0) vec4f {
+                return vec4f(textureLoad(detail, vec2i(0), 0).r * textureLoad(original, vec2i(0), 0).g,
+                             textureLoad(previous, vec2i(0), 0).g,
+                             textureLoad(auxiliary, vec2i(0), 0).b, 1);
             }
         "#;
         let mut renderer = WgpuHeadlessRenderer::new()?;
@@ -1153,58 +1184,77 @@ mod tests {
             ..Default::default()
         };
         let id = CanvasCaptureId(84);
-        let mut scene = Scene::default();
-        let start = scene.begin_canvas_capture();
-        scene.insert_primitive(child);
-        let stages = ["first", "second"]
-            .into_iter()
-            .map(|entry| CanvasEffectStage {
-                size: gpui::size(4, 4),
-                format: CanvasStageFormat::Rgba8Unorm,
-                shader_label: entry.into(),
-                metal_source: None,
-                wgsl_source: Some(shader.into()),
-                hlsl_source: None,
-                vertex_entry: "vs_main".into(),
-                fragment_entry: entry.into(),
-                uniforms: Vec::new(),
-            })
-            .collect();
-        scene
-            .end_canvas_capture_with_resource_plan(
-                start,
-                id,
-                bounds,
-                ContentMask { bounds },
-                1.,
-                CanvasEffectChain {
-                    sampling: CanvasCaptureSampling::Base,
-                    stages,
-                    composite: CanvasEffectPass {
-                        id: CanvasEffectId(id.0),
-                        capture_id: id,
-                        bounds,
-                        content_mask: ContentMask { bounds },
-                        shader_label: "Canvas auxiliary composite".into(),
-                        metal_source: None,
-                        wgsl_source: Some(shader.into()),
-                        hlsl_source: None,
-                        vertex_entry: "vs_main".into(),
-                        fragment_entry: "composite".into(),
-                        uniforms: Vec::new(),
-                        transparent_overlay: false,
+        let pass_inputs = vec![
+            [None; 2],
+            [None; 2],
+            [None; 2],
+            [None; 2],
+            [Some(0), Some(1)],
+            [Some(1), Some(0)],
+        ];
+        for (entries, composite_entry, pass_inputs) in [
+            (&["first", "second"][..], "composite", Vec::new()),
+            (
+                &["first", "second", "second", "second", "third"][..],
+                "composite_graph",
+                pass_inputs,
+            ),
+        ] {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(child.clone());
+            let stages = entries
+                .iter()
+                .copied()
+                .map(|entry| CanvasEffectStage {
+                    size: gpui::size(4, 4),
+                    format: CanvasStageFormat::Rgba8Unorm,
+                    shader_label: entry.into(),
+                    metal_source: None,
+                    wgsl_source: Some(shader.into()),
+                    hlsl_source: None,
+                    vertex_entry: "vs_main".into(),
+                    fragment_entry: entry.into(),
+                    uniforms: Vec::new(),
+                })
+                .collect();
+            scene
+                .end_canvas_capture_with_resource_plan(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages,
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas auxiliary composite".into(),
+                            metal_source: None,
+                            wgsl_source: Some(shader.into()),
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: composite_entry.into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
                     },
-                },
-                CanvasEffectResources {
-                    auxiliary_stage: Some(0),
-                    ..Default::default()
-                },
-            )
-            .map_err(anyhow::Error::msg)?;
-        scene.finish();
-        let image = renderer.render_scene_to_image(&scene, viewport)?;
-        assert_eq!(image.get_pixel(1, 1).0, [255, 255, 255, 255]);
-        assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
+                    CanvasEffectResources {
+                        auxiliary_stage: (composite_entry == "composite").then_some(0),
+                        pass_inputs,
+                        ..Default::default()
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, viewport)?;
+            assert_eq!(image.get_pixel(1, 1).0, [255, 255, 255, 255]);
+            assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
+        }
         Ok(())
     }
 

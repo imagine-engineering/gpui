@@ -319,6 +319,14 @@ pub struct CanvasEffectResources {
     /// The output is bound at Metal texture index 3, WGSL group 0 binding 6,
     /// and HLSL `t4`. Before this stage runs, that binding holds the capture.
     pub auxiliary_stage: Option<usize>,
+    /// Explicit stage reads for each intermediate pass and the final composite.
+    ///
+    /// If present, there must be one entry per pass in draw order. Each slot
+    /// can name only a stage that has already rendered. Empty slots bind the
+    /// original capture. The first slot uses the auxiliary binding, and the
+    /// second uses Metal texture 4, WGSL group 0 binding 7, or HLSL `t5`.
+    /// This mapping replaces `auxiliary_stage` when provided.
+    pub pass_inputs: Vec<[Option<usize>; 2]>,
 }
 
 /// Recorded subtree operation range captured offscreen and composited through an effect pass.
@@ -350,9 +358,20 @@ pub struct CanvasCaptureRange {
     pub mipmapped_stage: Option<usize>,
     /// Output retained for separate sampling by later stages and the composite.
     pub auxiliary_stage: Option<usize>,
+    /// Earlier stage reads for each pass, including the final composite.
+    pub pass_inputs: Vec<[Option<usize>; 2]>,
 }
 
 impl CanvasCaptureRange {
+    /// Separate bindings from earlier stages, with the usual global auxiliary
+    /// selection when no per-pass inputs were supplied.
+    pub fn inputs_for_pass(&self, pass: usize) -> [Option<usize>; 2] {
+        self.pass_inputs
+            .get(pass)
+            .copied()
+            .unwrap_or_else(|| [self.auxiliary_stage.filter(|&stage| stage < pass), None])
+    }
+
     /// Whether this stage writes the retained current result.
     pub fn is_history_stage(&self, index: usize) -> bool {
         self.history.is_some_and(|history| history.stage == index)
@@ -708,6 +727,7 @@ impl Scene {
             mesh: resources.mesh,
             mipmapped_stage: resources.mipmapped_stage,
             auxiliary_stage: resources.auxiliary_stage,
+            pass_inputs: resources.pass_inputs,
         })
     }
 
@@ -732,8 +752,8 @@ impl Scene {
         if pw > caps.max_capture_dimension as u64 || ph > caps.max_capture_dimension as u64 {
             return Err("canvas capture dimensions exceed backend limit");
         }
-        if capture.stages.len() > 4 {
-            return Err("Canvas effect chains support up to four intermediate stages");
+        if capture.stages.len() > 16 {
+            return Err("Canvas effect chains support up to sixteen intermediate stages");
         }
         for stage in &capture.stages {
             let extent = 1..=caps.max_capture_dimension;
@@ -761,6 +781,16 @@ impl Scene {
             .is_some_and(|stage| stage >= capture.stages.len())
         {
             return Err("invalid Canvas auxiliary stage");
+        }
+        if !capture.pass_inputs.is_empty()
+            && (capture.pass_inputs.len() != capture.stages.len() + 1
+                || capture
+                    .pass_inputs
+                    .iter()
+                    .enumerate()
+                    .any(|(pass, inputs)| inputs.iter().flatten().any(|&source| source >= pass)))
+        {
+            return Err("Canvas pass inputs must reference completed stages");
         }
         if capture
             .shader_buffer
@@ -2520,7 +2550,7 @@ mod tests {
         };
         let mut chain = CanvasEffectChain {
             sampling: CanvasCaptureSampling::Mipmapped,
-            stages: vec![stage.clone(); 5],
+            stages: vec![stage.clone(); 17],
             composite: CanvasEffectPass {
                 id: CanvasEffectId(1),
                 capture_id: id,
@@ -2538,7 +2568,7 @@ mod tests {
         };
         assert_eq!(
             scene.end_canvas_capture_with_chain(0, id, bounds, mask.clone(), 1., chain.clone()),
-            Err("Canvas effect chains support up to four intermediate stages")
+            Err("Canvas effect chains support up to sixteen intermediate stages")
         );
         chain.stages.truncate(2);
         chain.stages[1].size = size(4096, 4096);
@@ -2548,9 +2578,30 @@ mod tests {
         );
         assert!(scene.canvas_captures().is_empty());
         chain.stages[1].size = size(4, 4);
-        scene
-            .end_canvas_capture_with_chain(0, id, bounds, mask, 1., chain)
-            .unwrap();
+        let mut register = |pass_inputs| {
+            scene.end_canvas_capture_with_resource_plan(
+                0,
+                id,
+                bounds,
+                mask.clone(),
+                1.,
+                chain.clone(),
+                CanvasEffectResources {
+                    pass_inputs,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(
+            register(vec![[None; 2]; 2]),
+            Err("Canvas pass inputs must reference completed stages"),
+        );
+        assert_eq!(
+            register(vec![[None; 2], [None, Some(1)], [None; 2]]),
+            Err("Canvas pass inputs must reference completed stages"),
+        );
+        let inputs = vec![[None; 2], [None, Some(0)], [Some(1), Some(0)]];
+        register(inputs.clone()).unwrap();
 
         let mut next = Scene::default();
         next.replay(0..1, &scene);
@@ -2559,6 +2610,7 @@ mod tests {
         assert_eq!(capture.stages[0].size, size(8, 8));
         assert_eq!(capture.stages[1].size, size(4, 4));
         assert_eq!(capture.stages[1].uniforms, vec![1; 16]);
+        assert_eq!(capture.pass_inputs, inputs);
     }
 
     #[test]

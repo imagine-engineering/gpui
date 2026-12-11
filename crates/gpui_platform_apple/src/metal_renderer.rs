@@ -484,7 +484,7 @@ struct CanvasMetalEncoder<'a> {
     sampler: &'a ProtocolObject<dyn MTLSamplerState>,
     capture: &'a ProtocolObject<dyn MTLTexture>,
     history: Option<&'a ProtocolObject<dyn MTLTexture>>,
-    auxiliary: Option<&'a ProtocolObject<dyn MTLTexture>>,
+    inputs: [Option<&'a ProtocolObject<dyn MTLTexture>>; 2],
     shader_buffer: Option<&'a ProtocolObject<dyn MTLBuffer>>,
     mesh_depth_state: &'a ProtocolObject<dyn MTLDepthStencilState>,
 }
@@ -571,7 +571,9 @@ impl CanvasMetalEncoder<'_> {
             encoder.setFragmentTexture_atIndex(Some(input), 0);
             encoder.setFragmentTexture_atIndex(Some(self.capture), 1);
             encoder.setFragmentTexture_atIndex(Some(self.history.unwrap_or(self.capture)), 2);
-            encoder.setFragmentTexture_atIndex(Some(self.auxiliary.unwrap_or(self.capture)), 3);
+            for (index, input) in self.inputs.into_iter().enumerate() {
+                encoder.setFragmentTexture_atIndex(Some(input.unwrap_or(self.capture)), 3 + index);
+            }
             encoder.setFragmentSamplerState_atIndex(Some(self.sampler), 0);
             let uniforms_ptr = ptr::NonNull::new_unchecked(uniforms.as_ptr() as *mut _);
             encoder.setFragmentBytes_length_atIndex(uniforms_ptr, uniforms.len(), 0);
@@ -1276,11 +1278,12 @@ impl MetalRenderer {
                             sampler: &self.canvas_state.sampler,
                             capture: original,
                             history: history.as_ref().map(|entry| &*entry.targets.previous),
-                            auxiliary: None,
+                            inputs: [None; 2],
                             shader_buffer: shader_buffer.as_deref(),
                             mesh_depth_state: &self.canvas_state.mesh_depth_state,
                         };
                         let mut source = original;
+                        let mut outputs = Vec::with_capacity(capture.stages.len());
                         let mut scratch =
                             self.canvas_state.stage_targets[stages_used..stage_end].iter();
                         for (index, (stage, pipeline)) in
@@ -1302,6 +1305,9 @@ impl MetalRenderer {
                                 .filter(|mesh| mesh.depth)
                                 .map(|_| canvas_mesh_depth(&device, target))
                                 .transpose()?;
+                            encoder.inputs = capture
+                                .inputs_for_pass(index)
+                                .map(|stage| stage.and_then(|index| outputs.get(index).copied()));
                             encoder.draw(
                                 target,
                                 source,
@@ -1318,11 +1324,12 @@ impl MetalRenderer {
                                 blit.generateMipmapsForTexture(target);
                                 blit.endEncoding();
                             }
-                            if capture.auxiliary_stage == Some(index) {
-                                encoder.auxiliary = Some(target);
-                            }
                             source = target;
+                            outputs.push(source);
                         }
+                        encoder.inputs = capture
+                            .inputs_for_pass(capture.stages.len())
+                            .map(|stage| stage.and_then(|index| outputs.get(index).copied()));
                         encoder.draw(
                             texture,
                             source,
@@ -3498,7 +3505,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_metal_samples_an_earlier_auxiliary_output() -> Result<()> {
+    fn canvas_metal_routes_earlier_outputs_to_later_passes() -> Result<()> {
         use gpui::{
             CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
             CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasStageFormat,
@@ -3521,6 +3528,21 @@ mod tests {
             ) {
                 return float4(auxiliary.read(uint2(0)).r, original.read(uint2(0)).g, previous.read(uint2(0)).b, 1);
             }
+            fragment float4 third(
+                texture2d<float> firstRead [[texture(3)]],
+                texture2d<float> secondRead [[texture(4)]]
+            ) {
+                return float4(0, firstRead.read(uint2(0)).r * secondRead.read(uint2(0)).b, 0, 1);
+            }
+            fragment float4 composite_graph(
+                texture2d<float> previous [[texture(0)]],
+                texture2d<float> original [[texture(1)]],
+                texture2d<float> firstRead [[texture(3)]],
+                texture2d<float> secondRead [[texture(4)]]
+            ) {
+                return float4(secondRead.read(uint2(0)).r * original.read(uint2(0)).g,
+                              previous.read(uint2(0)).g, firstRead.read(uint2(0)).b, 1);
+            }
         "#;
         let mut renderer =
             MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
@@ -3536,58 +3558,77 @@ mod tests {
             ..Default::default()
         };
         let id = CanvasCaptureId(84);
-        let mut scene = Scene::default();
-        let start = scene.begin_canvas_capture();
-        scene.insert_primitive(child);
-        let stages = ["first", "second"]
-            .into_iter()
-            .map(|entry| CanvasEffectStage {
-                size: gpui::size(4, 4),
-                format: CanvasStageFormat::Rgba8Unorm,
-                shader_label: entry.into(),
-                metal_source: Some(shader.into()),
-                wgsl_source: None,
-                hlsl_source: None,
-                vertex_entry: "vs_main".into(),
-                fragment_entry: entry.into(),
-                uniforms: Vec::new(),
-            })
-            .collect();
-        scene
-            .end_canvas_capture_with_resource_plan(
-                start,
-                id,
-                bounds,
-                ContentMask { bounds },
-                1.,
-                CanvasEffectChain {
-                    sampling: CanvasCaptureSampling::Base,
-                    stages,
-                    composite: CanvasEffectPass {
-                        id: CanvasEffectId(id.0),
-                        capture_id: id,
-                        bounds,
-                        content_mask: ContentMask { bounds },
-                        shader_label: "Canvas auxiliary composite".into(),
-                        metal_source: Some(shader.into()),
-                        wgsl_source: None,
-                        hlsl_source: None,
-                        vertex_entry: "vs_main".into(),
-                        fragment_entry: "composite".into(),
-                        uniforms: Vec::new(),
-                        transparent_overlay: false,
+        let pass_inputs = vec![
+            [None; 2],
+            [None; 2],
+            [None; 2],
+            [None; 2],
+            [Some(0), Some(1)],
+            [Some(1), Some(0)],
+        ];
+        for (entries, composite_entry, pass_inputs) in [
+            (&["first", "second"][..], "composite", Vec::new()),
+            (
+                &["first", "second", "second", "second", "third"][..],
+                "composite_graph",
+                pass_inputs,
+            ),
+        ] {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(child.clone());
+            let stages = entries
+                .iter()
+                .copied()
+                .map(|entry| CanvasEffectStage {
+                    size: gpui::size(4, 4),
+                    format: CanvasStageFormat::Rgba8Unorm,
+                    shader_label: entry.into(),
+                    metal_source: Some(shader.into()),
+                    wgsl_source: None,
+                    hlsl_source: None,
+                    vertex_entry: "vs_main".into(),
+                    fragment_entry: entry.into(),
+                    uniforms: Vec::new(),
+                })
+                .collect();
+            scene
+                .end_canvas_capture_with_resource_plan(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages,
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas auxiliary composite".into(),
+                            metal_source: Some(shader.into()),
+                            wgsl_source: None,
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: composite_entry.into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
                     },
-                },
-                CanvasEffectResources {
-                    auxiliary_stage: Some(0),
-                    ..Default::default()
-                },
-            )
-            .map_err(anyhow::Error::msg)?;
-        scene.finish();
-        let image = renderer.render_scene_to_image(&scene, viewport)?;
-        assert_eq!(image.get_pixel(1, 1).0, [255, 255, 255, 255]);
-        assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
+                    CanvasEffectResources {
+                        auxiliary_stage: (composite_entry == "composite").then_some(0),
+                        pass_inputs,
+                        ..Default::default()
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, viewport)?;
+            assert_eq!(image.get_pixel(1, 1).0, [255, 255, 255, 255]);
+            assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
+        }
         Ok(())
     }
 

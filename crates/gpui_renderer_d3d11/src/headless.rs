@@ -679,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_d3d11_samples_an_earlier_auxiliary_output() -> Result<()> {
+    fn canvas_d3d11_routes_earlier_outputs_to_later_passes() -> Result<()> {
         use gpui::{
             CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
             CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasStageFormat,
@@ -688,6 +688,7 @@ mod tests {
             Texture2D<float4> previous : register(t0);
             Texture2D<float4> original : register(t1);
             Texture2D<float4> auxiliary : register(t4);
+            Texture2D<float4> detail : register(t5);
             float4 vs_main(uint index : SV_VertexID) : SV_Position {
                 const float2 positions[] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
                 return float4(positions[index], 0, 1);
@@ -701,64 +702,92 @@ mod tests {
                               original.Load(int3(0, 0, 0)).g,
                               previous.Load(int3(0, 0, 0)).b, 1);
             }
+            float4 third() : SV_Target0 {
+                return float4(0, auxiliary.Load(int3(0, 0, 0)).r *
+                                 detail.Load(int3(0, 0, 0)).b, 0, 1);
+            }
+            float4 composite_graph() : SV_Target0 {
+                return float4(detail.Load(int3(0, 0, 0)).r * original.Load(int3(0, 0, 0)).g,
+                              previous.Load(int3(0, 0, 0)).g,
+                              auxiliary.Load(int3(0, 0, 0)).b, 1);
+            }
         "#;
         let mut renderer = D3D11HeadlessRenderer::new()?;
         let viewport = device_size(8, 4);
         let child = solid_quad(0., 0., 4., 4., gpui::rgb(0x00ff00).into());
         let bounds = child.bounds;
         let id = CanvasCaptureId(84);
-        let mut scene = Scene::default();
-        let start = scene.begin_canvas_capture();
-        scene.insert_primitive(child);
-        let stages = ["first", "second"]
-            .into_iter()
-            .map(|entry| CanvasEffectStage {
-                size: gpui::size(4, 4),
-                format: CanvasStageFormat::Rgba8Unorm,
-                shader_label: entry.into(),
-                metal_source: None,
-                wgsl_source: None,
-                hlsl_source: Some(shader.into()),
-                vertex_entry: "vs_main".into(),
-                fragment_entry: entry.into(),
-                uniforms: Vec::new(),
-            })
-            .collect();
-        scene
-            .end_canvas_capture_with_resource_plan(
-                start,
-                id,
-                bounds,
-                ContentMask { bounds },
-                1.,
-                CanvasEffectChain {
-                    sampling: CanvasCaptureSampling::Base,
-                    stages,
-                    composite: CanvasEffectPass {
-                        id: CanvasEffectId(id.0),
-                        capture_id: id,
-                        bounds,
-                        content_mask: ContentMask { bounds },
-                        shader_label: "Canvas auxiliary composite".into(),
-                        metal_source: None,
-                        wgsl_source: None,
-                        hlsl_source: Some(shader.into()),
-                        vertex_entry: "vs_main".into(),
-                        fragment_entry: "composite".into(),
-                        uniforms: Vec::new(),
-                        transparent_overlay: false,
+        let pass_inputs = vec![
+            [None; 2],
+            [None; 2],
+            [None; 2],
+            [None; 2],
+            [Some(0), Some(1)],
+            [Some(1), Some(0)],
+        ];
+        for (entries, composite_entry, pass_inputs) in [
+            (&["first", "second"][..], "composite", Vec::new()),
+            (
+                &["first", "second", "second", "second", "third"][..],
+                "composite_graph",
+                pass_inputs,
+            ),
+        ] {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(child.clone());
+            let stages = entries
+                .iter()
+                .copied()
+                .map(|entry| CanvasEffectStage {
+                    size: gpui::size(4, 4),
+                    format: CanvasStageFormat::Rgba8Unorm,
+                    shader_label: entry.into(),
+                    metal_source: None,
+                    wgsl_source: None,
+                    hlsl_source: Some(shader.into()),
+                    vertex_entry: "vs_main".into(),
+                    fragment_entry: entry.into(),
+                    uniforms: Vec::new(),
+                })
+                .collect();
+            scene
+                .end_canvas_capture_with_resource_plan(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages,
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas auxiliary composite".into(),
+                            metal_source: None,
+                            wgsl_source: None,
+                            hlsl_source: Some(shader.into()),
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: composite_entry.into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
                     },
-                },
-                CanvasEffectResources {
-                    auxiliary_stage: Some(0),
-                    ..Default::default()
-                },
-            )
-            .map_err(anyhow::Error::msg)?;
-        scene.finish();
-        let image = renderer.render_scene_to_image(&scene, viewport)?;
-        assert_eq!(image.get_pixel(1, 1).0, [255, 255, 255, 255]);
-        assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
+                    CanvasEffectResources {
+                        auxiliary_stage: (composite_entry == "composite").then_some(0),
+                        pass_inputs,
+                        ..Default::default()
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, viewport)?;
+            assert_eq!(image.get_pixel(1, 1).0, [255, 255, 255, 255]);
+            assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
+        }
         Ok(())
     }
 

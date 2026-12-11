@@ -278,7 +278,7 @@ impl CanvasDirectXState {
         });
         let history_input = history.as_ref().map_or(&original, |(sample, _)| sample);
         let mut source = original.clone();
-        let mut auxiliary = original.clone();
+        let mut outputs = Vec::with_capacity(capture.stages.len());
         for (index, (stage, pipeline)) in capture.stages.iter().zip(&intermediate).enumerate() {
             let target = if capture.is_history_stage(index) {
                 &history
@@ -299,7 +299,11 @@ impl CanvasDirectXState {
                     pipeline,
                     uniforms: &stage.uniforms,
                     textures: [&source, &original, history_input],
-                    auxiliary: &auxiliary,
+                    inputs: capture.inputs_for_pass(index).map(|stage| {
+                        stage
+                            .and_then(|index| outputs.get(index))
+                            .unwrap_or(&original)
+                    }),
                     sampler,
                     shader_buffer: shader_buffer.as_ref(),
                     mesh: capture.mesh.filter(|mesh| mesh.stage == index),
@@ -316,9 +320,7 @@ impl CanvasDirectXState {
             } else {
                 target.sample.clone()
             };
-            if capture.auxiliary_stage == Some(index) {
-                auxiliary = source.clone();
-            }
+            outputs.push(source.clone());
         }
         self.draw(
             devices,
@@ -329,7 +331,11 @@ impl CanvasDirectXState {
                 pipeline: &composite,
                 uniforms: &pass.uniforms,
                 textures: [&source, &original, history_input],
-                auxiliary: &auxiliary,
+                inputs: capture.inputs_for_pass(capture.stages.len()).map(|stage| {
+                    stage
+                        .and_then(|index| outputs.get(index))
+                        .unwrap_or(&original)
+                }),
                 sampler,
                 shader_buffer: shader_buffer.as_ref(),
                 mesh: None,
@@ -437,7 +443,7 @@ impl CanvasDirectXState {
             let shader_buffer = [draw.shader_buffer.cloned()];
             context.VSSetShaderResources(3, Some(&shader_buffer));
             context.PSSetShaderResources(3, Some(&shader_buffer));
-            context.PSSetShaderResources(4, Some(&[Some(draw.auxiliary.clone())]));
+            context.PSSetShaderResources(4, Some(&draw.inputs.map(|input| Some(input.clone()))));
             if let Some(mesh) = draw.mesh {
                 context.DrawInstanced(mesh.vertices, mesh.instances, 0, 0);
             } else {
@@ -445,7 +451,7 @@ impl CanvasDirectXState {
             }
             // A stage output can be bound as an input by the next draw.
             context.VSSetShaderResources(3, Some(&[None]));
-            context.PSSetShaderResources(0, Some(&[None, None, None, None, None]));
+            context.PSSetShaderResources(0, Some(&[const { None }; 6]));
             context.RSSetState(rasterizer_state.as_ref());
         }
         Ok(())
@@ -459,7 +465,7 @@ struct CanvasDraw<'a> {
     pipeline: &'a CanvasPipeline,
     uniforms: &'a [u8],
     textures: [&'a ID3D11ShaderResourceView; 3],
-    auxiliary: &'a ID3D11ShaderResourceView,
+    inputs: [&'a ID3D11ShaderResourceView; 2],
     sampler: Option<&'a ID3D11SamplerState>,
     shader_buffer: Option<&'a ID3D11ShaderResourceView>,
     mesh: Option<CanvasMeshDraw>,
