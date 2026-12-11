@@ -1533,6 +1533,7 @@ pub struct Window {
     image_atlas_cache: WindowImageAtlasCache,
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
+    pub(crate) canvas_text: crate::canvas_text::CanvasTextState,
     glyph_cache: WindowGlyphCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -2749,6 +2750,7 @@ impl Window {
             image_atlas_cache: WindowImageAtlasCache::new(MAX_INACTIVE_IMAGE_ATLAS_BYTES),
             last_atlas_scale_factor: scale_factor,
             text_system,
+            canvas_text: Default::default(),
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -5431,20 +5433,40 @@ impl Window {
         &mut self,
         id: crate::CanvasCaptureId,
         bounds: Bounds<Pixels>,
-        mut chain: crate::CanvasEffectChain,
+        chain: crate::CanvasEffectChain,
         paint_children: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, &'static str> {
+        self.paint_canvas_effect_chain_after(id, bounds, |window| {
+            (paint_children(window), Some(chain))
+        })
+    }
+
+    /// Paints a live child once, then registers a filter chain chosen from that paint.
+    ///
+    /// A caller collecting shaped text with [`Self::paint_canvas_text`] can use
+    /// its result to build the pass uniforms. Returning no chain retains the
+    /// ordinary child paint.
+    pub fn paint_canvas_effect_chain_after<R>(
+        &mut self,
+        id: crate::CanvasCaptureId,
+        bounds: Bounds<Pixels>,
+        paint_children: impl FnOnce(&mut Self) -> (R, Option<crate::CanvasEffectChain>),
     ) -> Result<R, &'static str> {
         self.invalidator.debug_assert_paint();
 
         let scale_factor = self.scale_factor();
         let scaled_bounds = bounds.scale(scale_factor);
         let content_mask = self.snapped_content_mask();
+        let start_op = self.next_frame.scene.begin_canvas_capture();
+        let (result, chain) = paint_children(self);
+        let Some(mut chain) = chain else {
+            return Ok(result);
+        };
+
         chain.composite.capture_id = id;
         chain.composite.bounds = scaled_bounds;
         chain.composite.content_mask = content_mask.clone();
 
-        let start_op = self.next_frame.scene.begin_canvas_capture();
-        let result = paint_children(self);
         if !chain.stages.is_empty()
             && !matches!(
                 self.canvas_capabilities().backend,

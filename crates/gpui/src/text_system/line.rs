@@ -1,7 +1,7 @@
 use crate::{
-    App, Bounds, DevicePixels, Half, Hsla, LineLayout, Pixels, Point, RenderGlyphParams, Result,
-    SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window, WrapBoundary,
-    WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
+    App, Bounds, CanvasTextGlyph, DevicePixels, Half, Hsla, LineLayout, Pixels, Point,
+    RenderGlyphParams, Result, SharedString, StrikethroughStyle, TextAlign, UnderlineStyle, Window,
+    WrapBoundary, WrappedLineLayout, black, fill, point, px, size, underline_y_offset,
 };
 use derive_more::{Deref, DerefMut};
 use smallvec::SmallVec;
@@ -564,6 +564,7 @@ fn paint_line(
         let mut anchor_position = px(0.);
         let mut max_glyph_size = size(px(0.), px(0.));
         let mut first_glyph_x = origin.x;
+        let mut captured_line = window.begin_canvas_text_line();
         for (run_ix, run) in layout.runs.iter().enumerate() {
             max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
 
@@ -623,6 +624,7 @@ fn paint_line(
                         wraps.peek(),
                     );
                     glyph_origin.y += line_height;
+                    captured_line = window.begin_canvas_text_line();
                     anchor_x = glyph_origin.x;
                     anchor_position = glyph.position.x;
                 }
@@ -727,21 +729,38 @@ fn paint_line(
                 let content_mask = window.content_mask();
                 if max_glyph_bounds.intersects(&content_mask.bounds) {
                     let vertical_offset = point(px(0.0), glyph.position.y);
+                    let paint_origin = glyph_origin + baseline_offset + vertical_offset;
                     if glyph.is_emoji {
                         window.paint_emoji(
-                            glyph_origin + baseline_offset + vertical_offset,
+                            paint_origin,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
                         )?;
                     } else {
                         window.paint_glyph(
-                            glyph_origin + baseline_offset + vertical_offset,
+                            paint_origin,
                             run.font_id,
                             glyph.id,
                             layout.font_size,
                             color,
                         )?;
+                    }
+                    if let Some(line) = captured_line {
+                        window.record_canvas_text_glyph(CanvasTextGlyph {
+                            line,
+                            run: run_ix,
+                            byte_index: glyph.index,
+                            font_id: run.font_id,
+                            glyph_id: glyph.id,
+                            is_emoji: glyph.is_emoji,
+                            font_size: layout.font_size,
+                            line_height,
+                            origin: paint_origin,
+                            layout_bounds: max_glyph_bounds,
+                            clip: content_mask.bounds,
+                            color: color.opacity(window.element_opacity()),
+                        });
                     }
                 }
             }
@@ -1583,6 +1602,69 @@ mod tests {
         );
         line.decoration_runs = SmallVec::from(decorations.to_vec());
         with_glyph_advance(line, if zero_advance { px(0.) } else { px(8.) })
+    }
+
+    #[gpui::test]
+    fn canvas_text_preserves_wrapped_baselines_scope_clips_and_nested_budget(
+        cx: &mut TestAppContext,
+    ) {
+        test_underline_handler_at_scales(cx, |window, cx| {
+            let line = underline_test_line("abcdef", &[], false, window);
+            let wrapped = WrappedLine {
+                layout: Arc::new(WrappedLineLayout {
+                    unwrapped_layout: line.layout,
+                    wrap_boundaries: SmallVec::from_buf([WrapBoundary {
+                        run_ix: 0,
+                        glyph_ix: 3,
+                    }]),
+                    wrap_width: Some(px(24.)),
+                }),
+                text: line.text,
+                decoration_runs: Vec::new(),
+            };
+            let bounds = Bounds::new(point(px(30.), px(7.)), size(px(100.), px(70.)));
+            let mask = crate::ContentMask {
+                bounds: Bounds::new(point(px(40.), px(10.)), size(px(28.), px(60.))),
+            };
+            let (inner, outer) = window.paint_canvas_text(bounds, 6, |window| {
+                let (_, inner) = window.paint_canvas_text(bounds, 1, |window| {
+                    window.with_content_mask(Some(mask.clone()), |window| {
+                        wrapped
+                            .paint(
+                                point(px(40.), px(10.)),
+                                px(20.),
+                                TextAlign::Left,
+                                None,
+                                window,
+                                cx,
+                            )
+                            .unwrap();
+                    });
+                });
+                inner
+            });
+            assert_eq!(outer.scale_factor, window.scale_factor());
+            assert_eq!(
+                outer.font_generation,
+                window.text_system().font_generation()
+            );
+            assert_eq!(outer.glyphs.len(), 6);
+            assert!(!outer.truncated);
+            assert_eq!(inner.glyphs, outer.glyphs[..1]);
+            assert!(inner.truncated);
+            let glyphs = outer.glyphs;
+            assert_eq!(
+                glyphs[0].clip,
+                Bounds::new(point(px(10.), px(3.)), mask.bounds.size)
+            );
+            assert_eq!(glyphs[0].origin.x, px(10.));
+            assert_eq!(glyphs[0].origin.x, glyphs[3].origin.x);
+            let baseline_gap = glyphs[3].origin.y - glyphs[0].origin.y;
+            assert!((baseline_gap - px(20.)).0.abs() < 0.0001);
+            assert_ne!(glyphs[0].line, glyphs[3].line);
+            assert_eq!(glyphs[3].byte_index, 3);
+            assert_eq!(glyphs[3].color.a, 0.5);
+        });
     }
 
     fn with_glyph_advance(mut line: ShapedLine, advance: Pixels) -> ShapedLine {
