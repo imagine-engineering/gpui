@@ -1331,6 +1331,33 @@ mod tests {
     };
 
     #[test]
+    fn canvas_glyph_raster_has_baseline_and_coverage() -> gpui::Result<()> {
+        let text = gpui::TextSystem::new(Arc::new(CosmicTextSystem::new_without_system_fonts(
+            "Lilex",
+        )));
+        text.add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+        ))])?;
+        let font = gpui::font("Lilex");
+        let mask = text
+            .rasterize_canvas_glyph(&font, gpui::px(40.), 'A')?
+            .expect("visible letter");
+        assert!(mask.bounds.origin.y.0 < 0);
+        assert!(mask.bounds.size.width.0 > 0 && mask.bounds.size.height.0 > 0);
+        assert!(mask.coverage.iter().any(|&alpha| alpha > 240));
+        assert!(mask.coverage.iter().any(|&alpha| alpha == 0));
+        assert!(
+            text.rasterize_canvas_glyph(&font, gpui::px(40.), ' ')?
+                .is_none()
+        );
+        assert!(
+            text.rasterize_canvas_glyph(&font, gpui::px(160.), 'A')
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn all_font_names_tracks_available_families() -> Result<()> {
         let text_system = gpui::TextSystem::new(Arc::new(
             CosmicTextSystem::new_without_system_fonts("IBM Plex Sans"),

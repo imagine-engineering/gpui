@@ -49,6 +49,17 @@ pub struct FontId(pub usize);
 #[derive(Hash, PartialEq, Eq, Clone, Copy, Debug)]
 pub struct FontFamilyId(pub usize);
 
+/// An 8-bit glyph coverage bitmap for a Canvas effect's font atlas.
+#[derive(Clone, Debug)]
+pub struct CanvasGlyphMask {
+    /// Bounds in bitmap pixels relative to the character's baseline origin.
+    pub bounds: Bounds<DevicePixels>,
+    /// Tightly packed grayscale coverage, in top-to-bottom row order.
+    pub coverage: Vec<u8>,
+    /// Advance of the shaped character at the requested atlas font size.
+    pub advance: Pixels,
+}
+
 /// Number of subpixel glyph variants along the X axis.
 pub const SUBPIXEL_VARIANTS_X: u8 = 4;
 
@@ -414,6 +425,83 @@ impl TextSystem {
         Ok(result * font_size)
     }
 
+    /// Rasterizes a character in the chosen font for a Canvas atlas.
+    ///
+    /// Atlas sampling is independent of the window scale. The caller chooses
+    /// a font size up to 128 pixels. Characters with no visible bitmap return
+    /// `None`, allowing the atlas to keep their cells transparent.
+    pub fn rasterize_canvas_glyph(
+        &self,
+        font: &Font,
+        font_size: Pixels,
+        character: char,
+    ) -> Result<Option<CanvasGlyphMask>> {
+        anyhow::ensure!(
+            font_size.0 > 0. && font_size.0 <= 128.,
+            "Canvas glyph size must be positive and at most 128 pixels"
+        );
+        let font_id = self.resolve_font(font);
+        let mut utf8 = [0; 4];
+        let text = character.encode_utf8(&mut utf8);
+        let layout = self.platform_text_system.layout_line(
+            text,
+            font_size,
+            &[FontRun {
+                len: text.len(),
+                font_id,
+            }],
+        );
+        let Some((font_id, glyph)) = layout
+            .runs
+            .iter()
+            .find_map(|run| run.glyphs.first().map(|glyph| (run.font_id, glyph)))
+            .filter(|(_, glyph)| glyph.id.0 != 0)
+        else {
+            return Ok(None);
+        };
+        let params = RenderGlyphParams {
+            font_id,
+            glyph_id: glyph.id,
+            font_size,
+            subpixel_variant: Point::default(),
+            scale_factor: 1.,
+            is_emoji: glyph.is_emoji,
+            subpixel_rendering: false,
+            dilation: 0,
+        };
+        // These one-time atlas rasters use their own lifetime and size limit.
+        let mut bounds = self.platform_text_system.glyph_raster_bounds(&params)?;
+        if bounds.size.width.0 <= 0 || bounds.size.height.0 <= 0 {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            bounds.size.width.0 <= 256 && bounds.size.height.0 <= 256,
+            "Canvas glyph bitmap exceeds 256 pixels per axis"
+        );
+        let (size, mut coverage) = self.rasterize_glyph_with_bounds(&params, bounds)?;
+        anyhow::ensure!(
+            size.width.0 > 0 && size.height.0 > 0 && size.width.0 <= 256 && size.height.0 <= 256,
+            "Canvas glyph bitmap exceeds its bounded extent"
+        );
+        let pixels = size.width.0 as usize * size.height.0 as usize;
+        if coverage.len() == 4 * pixels {
+            coverage = coverage.chunks_exact(4).map(|texel| texel[3]).collect();
+        }
+        anyhow::ensure!(
+            coverage.len() == pixels,
+            "invalid Canvas glyph coverage length"
+        );
+        if coverage.iter().all(|alpha| *alpha == 0) {
+            return Ok(None);
+        }
+        bounds.size = size;
+        Ok(Some(CanvasGlyphMask {
+            bounds,
+            coverage,
+            advance: layout.width,
+        }))
+    }
+
     // Consider removing this?
     /// Returns the shaped layout width of for the given character, in the given font and size.
     pub fn layout_width(&self, font_id: FontId, font_size: Pixels, ch: char) -> Pixels {
@@ -753,9 +841,20 @@ impl WindowTextSystem {
             .baseline_offset(font_size, line_height)
     }
 
-    /// Changes whenever fonts are added, which can change how any text is shaped.
-    pub(crate) fn font_generation(&self) -> usize {
+    /// Changes whenever fonts are added, which can change text shaping and Canvas glyph atlases.
+    pub fn font_generation(&self) -> usize {
         self.text_system.font_generation.load(Ordering::Acquire)
+    }
+
+    /// Rasterizes a character for a Canvas effect's atlas using this window's fonts.
+    pub fn rasterize_canvas_glyph(
+        &self,
+        font: &Font,
+        font_size: Pixels,
+        character: char,
+    ) -> Result<Option<CanvasGlyphMask>> {
+        self.text_system
+            .rasterize_canvas_glyph(font, font_size, character)
     }
 
     pub(crate) fn layout_index(&self) -> LineLayoutIndex {

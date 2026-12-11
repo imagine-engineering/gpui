@@ -904,6 +904,31 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn canvas_glyph_raster_has_baseline_and_coverage() -> gpui::Result<()> {
+        let text = gpui::TextSystem::new(Arc::new(AppleTextSystem::new()));
+        text.add_fonts(vec![std::borrow::Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/lilex/Lilex-Regular.ttf"
+        ))])?;
+        let font = gpui::font("Lilex");
+        let mask = text
+            .rasterize_canvas_glyph(&font, gpui::px(40.), 'A')?
+            .expect("visible letter");
+        assert!(mask.bounds.origin.y.0 < 0);
+        assert!(mask.bounds.size.width.0 > 0 && mask.bounds.size.height.0 > 0);
+        assert!(mask.coverage.iter().any(|&alpha| alpha > 240));
+        assert!(mask.coverage.iter().any(|&alpha| alpha == 0));
+        assert!(
+            text.rasterize_canvas_glyph(&font, gpui::px(40.), ' ')?
+                .is_none()
+        );
+        assert!(
+            text.rasterize_canvas_glyph(&font, gpui::px(160.), 'A')
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn color_glyph_support_is_detected_from_tables() {
         let fonts = AppleTextSystem::new();
         fonts
