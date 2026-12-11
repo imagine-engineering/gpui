@@ -726,11 +726,12 @@ impl Scene {
             if mesh.stage >= capture.stages.len() {
                 return Err("invalid Canvas mesh stage");
             }
+            // Bound shader work without losing exact float32 mesh/instance indexing.
             let work = u64::from(mesh.vertices) * u64::from(mesh.instances);
             if mesh.vertices == 0
                 || mesh.vertices % 3 != 0
                 || mesh.instances == 0
-                || work > (caps.max_capture_bytes as u64 / 16)
+                || work > (1 << f32::MANTISSA_DIGITS)
             {
                 return Err("invalid Canvas mesh draw extent");
             }
@@ -2263,6 +2264,18 @@ mod tests {
                 chain.clone(),
                 CanvasMeshDraw {
                     vertices: 4,
+                    ..mesh
+                }
+            ),
+            Err("invalid Canvas mesh draw extent"),
+        );
+        assert_eq!(
+            register(
+                &mut scene,
+                chain.clone(),
+                CanvasMeshDraw {
+                    vertices: 6,
+                    instances: 3_000_000,
                     ..mesh
                 }
             ),
