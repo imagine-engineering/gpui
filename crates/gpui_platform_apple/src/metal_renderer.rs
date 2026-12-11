@@ -484,6 +484,7 @@ struct CanvasMetalEncoder<'a> {
     sampler: &'a ProtocolObject<dyn MTLSamplerState>,
     capture: &'a ProtocolObject<dyn MTLTexture>,
     history: Option<&'a ProtocolObject<dyn MTLTexture>>,
+    auxiliary: Option<&'a ProtocolObject<dyn MTLTexture>>,
     shader_buffer: Option<&'a ProtocolObject<dyn MTLBuffer>>,
     mesh_depth_state: &'a ProtocolObject<dyn MTLDepthStencilState>,
 }
@@ -570,6 +571,7 @@ impl CanvasMetalEncoder<'_> {
             encoder.setFragmentTexture_atIndex(Some(input), 0);
             encoder.setFragmentTexture_atIndex(Some(self.capture), 1);
             encoder.setFragmentTexture_atIndex(Some(self.history.unwrap_or(self.capture)), 2);
+            encoder.setFragmentTexture_atIndex(Some(self.auxiliary.unwrap_or(self.capture)), 3);
             encoder.setFragmentSamplerState_atIndex(Some(self.sampler), 0);
             let uniforms_ptr = ptr::NonNull::new_unchecked(uniforms.as_ptr() as *mut _);
             encoder.setFragmentBytes_length_atIndex(uniforms_ptr, uniforms.len(), 0);
@@ -1269,11 +1271,12 @@ impl MetalRenderer {
                             clear_canvas_history(&command_buffer, &entry.targets.previous)?;
                         }
                         let original = &*self.canvas_state.capture_targets[idx];
-                        let encoder = CanvasMetalEncoder {
+                        let mut encoder = CanvasMetalEncoder {
                             commands: &command_buffer,
                             sampler: &self.canvas_state.sampler,
                             capture: original,
                             history: history.as_ref().map(|entry| &*entry.targets.previous),
+                            auxiliary: None,
                             shader_buffer: shader_buffer.as_deref(),
                             mesh_depth_state: &self.canvas_state.mesh_depth_state,
                         };
@@ -1314,6 +1317,9 @@ impl MetalRenderer {
                                     .context("creating a Canvas stage mipmap encoder")?;
                                 blit.generateMipmapsForTexture(target);
                                 blit.endEncoding();
+                            }
+                            if capture.auxiliary_stage == Some(index) {
+                                encoder.auxiliary = Some(target);
                             }
                             source = target;
                         }
@@ -3488,6 +3494,100 @@ mod tests {
         let diagnostics = renderer.canvas_diagnostics();
         assert_eq!(diagnostics.capture_alloc_bytes, 84);
         assert_eq!(diagnostics.readback_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_metal_samples_an_earlier_auxiliary_output() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasStageFormat,
+        };
+        let shader = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 vs_main(uint index [[vertex_id]]) {
+                const float2 positions[] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(positions[index], 0, 1);
+            }
+            fragment float4 first(texture2d<float> auxiliary [[texture(3)]]) {
+                return float4(auxiliary.read(uint2(0)).g, 0, 0, 1);
+            }
+            fragment float4 second() { return float4(0, 0, 1, 1); }
+            fragment float4 composite(
+                texture2d<float> previous [[texture(0)]],
+                texture2d<float> original [[texture(1)]],
+                texture2d<float> auxiliary [[texture(3)]]
+            ) {
+                return float4(auxiliary.read(uint2(0)).r, original.read(uint2(0)).g, previous.read(uint2(0)).b, 1);
+            }
+        "#;
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let viewport = size(DevicePixels(8), DevicePixels(4));
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(4.), ScaledPixels(4.)),
+        };
+        let child = gpui::Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::rgb(0x00ff00).into(),
+            ..Default::default()
+        };
+        let id = CanvasCaptureId(84);
+        let mut scene = Scene::default();
+        let start = scene.begin_canvas_capture();
+        scene.insert_primitive(child);
+        let stages = ["first", "second"]
+            .into_iter()
+            .map(|entry| CanvasEffectStage {
+                size: gpui::size(4, 4),
+                format: CanvasStageFormat::Rgba8Unorm,
+                shader_label: entry.into(),
+                metal_source: Some(shader.into()),
+                wgsl_source: None,
+                hlsl_source: None,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: entry.into(),
+                uniforms: Vec::new(),
+            })
+            .collect();
+        scene
+            .end_canvas_capture_with_resource_plan(
+                start,
+                id,
+                bounds,
+                ContentMask { bounds },
+                1.,
+                CanvasEffectChain {
+                    sampling: CanvasCaptureSampling::Base,
+                    stages,
+                    composite: CanvasEffectPass {
+                        id: CanvasEffectId(id.0),
+                        capture_id: id,
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        shader_label: "Canvas auxiliary composite".into(),
+                        metal_source: Some(shader.into()),
+                        wgsl_source: None,
+                        hlsl_source: None,
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "composite".into(),
+                        uniforms: Vec::new(),
+                        transparent_overlay: false,
+                    },
+                },
+                CanvasEffectResources {
+                    auxiliary_stage: Some(0),
+                    ..Default::default()
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(image.get_pixel(1, 1).0, [255, 255, 255, 255]);
+        assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
         Ok(())
     }
 

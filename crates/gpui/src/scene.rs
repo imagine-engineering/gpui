@@ -314,6 +314,11 @@ pub struct CanvasEffectResources {
     pub mesh: Option<CanvasMeshDraw>,
     /// Scratch stage whose output is sampled through a generated mip chain.
     pub mipmapped_stage: Option<usize>,
+    /// Earlier stage available to later fragment passes as a separate input.
+    ///
+    /// The output is bound at Metal texture index 3, WGSL group 0 binding 6,
+    /// and HLSL `t4`. Before this stage runs, that binding holds the capture.
+    pub auxiliary_stage: Option<usize>,
 }
 
 /// Recorded subtree operation range captured offscreen and composited through an effect pass.
@@ -343,6 +348,8 @@ pub struct CanvasCaptureRange {
     pub mesh: Option<CanvasMeshDraw>,
     /// Scratch stage that generates lower levels before the next pass.
     pub mipmapped_stage: Option<usize>,
+    /// Output retained for separate sampling by later stages and the composite.
+    pub auxiliary_stage: Option<usize>,
 }
 
 impl CanvasCaptureRange {
@@ -700,6 +707,7 @@ impl Scene {
             shader_buffer: resources.shader_buffer,
             mesh: resources.mesh,
             mipmapped_stage: resources.mipmapped_stage,
+            auxiliary_stage: resources.auxiliary_stage,
         })
     }
 
@@ -747,6 +755,12 @@ impl Scene {
             .is_some_and(|stage| stage >= capture.stages.len() || capture.is_history_stage(stage))
         {
             return Err("Canvas mipmaps require a scratch stage");
+        }
+        if capture
+            .auxiliary_stage
+            .is_some_and(|stage| stage >= capture.stages.len())
+        {
+            return Err("invalid Canvas auxiliary stage");
         }
         if capture
             .shader_buffer
@@ -2365,7 +2379,7 @@ mod tests {
             fragment_entry: "fragment".into(),
             uniforms: Vec::new(),
         });
-        let mut register = |stage, history| {
+        let mut register = |stage, history, auxiliary_stage| {
             scene.end_canvas_capture_with_resource_plan(
                 0,
                 id,
@@ -2376,12 +2390,13 @@ mod tests {
                 CanvasEffectResources {
                     mipmapped_stage: Some(stage),
                     history,
+                    auxiliary_stage,
                     ..Default::default()
                 },
             )
         };
         assert_eq!(
-            register(1, None),
+            register(1, None, None),
             Err("Canvas mipmaps require a scratch stage")
         );
         assert_eq!(
@@ -2391,16 +2406,22 @@ mod tests {
                     stage: 0,
                     generation: 1,
                     step: 0
-                })
+                }),
+                None
             ),
             Err("Canvas mipmaps require a scratch stage"),
         );
-        register(0, None).unwrap();
+        assert_eq!(
+            register(0, None, Some(1)),
+            Err("invalid Canvas auxiliary stage"),
+        );
+        register(0, None, Some(0)).unwrap();
         scene.finish();
         let mut replay = Scene::default();
         replay.replay(0..scene.len(), &scene);
         let capture = &replay.canvas_captures()[0];
         assert_eq!(capture.stage_sampling(0), CanvasCaptureSampling::Mipmapped);
+        assert_eq!(capture.auxiliary_stage, Some(0));
         assert_eq!(capture.additional_gpu_bytes(), Some((32 + 8 + 2 + 1) * 4));
     }
 

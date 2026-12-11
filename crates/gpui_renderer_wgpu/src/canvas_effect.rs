@@ -170,6 +170,16 @@ fn canvas_bind_group_layout(device: &wgpu::Device, with_buffer: bool) -> wgpu::B
             count: None,
         },
         wgpu::BindGroupLayoutEntry {
+            binding: 6,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
             binding: 5,
             visibility,
             ty: wgpu::BindingType::Buffer {
@@ -499,6 +509,7 @@ struct CanvasEncoder<'a> {
     sampler: &'a wgpu::Sampler,
     capture: &'a wgpu::TextureView,
     history: Option<&'a wgpu::TextureView>,
+    auxiliary: Option<&'a wgpu::TextureView>,
     shader_buffer: Option<&'a wgpu::Buffer>,
 }
 
@@ -544,6 +555,12 @@ impl CanvasEncoder<'_> {
             wgpu::BindGroupEntry {
                 binding: 4,
                 resource: wgpu::BindingResource::TextureView(self.history.unwrap_or(self.capture)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(
+                    self.auxiliary.unwrap_or(self.capture),
+                ),
             },
             wgpu::BindGroupEntry {
                 binding: 5,
@@ -786,7 +803,7 @@ impl WgpuRendererCore {
                     usage: wgpu::BufferUsages::STORAGE,
                 })
             });
-            let draw = CanvasEncoder {
+            let mut draw = CanvasEncoder {
                 device: &device,
                 layout: if shader_buffer.is_some() {
                     layout_with_buffer
@@ -798,6 +815,7 @@ impl WgpuRendererCore {
                 sampler: &sampler,
                 capture: sampled,
                 history: history.map(|pair| &pair.previous.levels[0]),
+                auxiliary: None,
                 shader_buffer: shader_buffer.as_ref(),
             };
             let mut source = sampled;
@@ -843,6 +861,9 @@ impl WgpuRendererCore {
                 if target.levels.len() > 1 {
                     let mip_pipeline = &stage_mip_pipelines[&target.texture.format()];
                     encode_mipmaps(&device, &mut encoder, mip_pipeline, &sampler, target);
+                }
+                if capture.auxiliary_stage == Some(index) {
+                    draw.auxiliary = Some(&target.sample_view);
                 }
                 source = &target.sample_view;
             }
@@ -1092,6 +1113,98 @@ mod tests {
                 pixel
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_wgpu_samples_an_earlier_auxiliary_output() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasStageFormat,
+        };
+        let shader = r#"
+            @group(0) @binding(1) var previous: texture_2d<f32>;
+            @group(0) @binding(3) var original: texture_2d<f32>;
+            @group(0) @binding(6) var auxiliary: texture_2d<f32>;
+            @vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+                let positions = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+                return vec4f(positions[index], 0, 1);
+            }
+            @fragment fn first() -> @location(0) vec4f {
+                return vec4f(textureLoad(auxiliary, vec2i(0), 0).g, 0, 0, 1);
+            }
+            @fragment fn second() -> @location(0) vec4f { return vec4f(0, 0, 1, 1); }
+            @fragment fn composite() -> @location(0) vec4f {
+                return vec4f(textureLoad(auxiliary, vec2i(0), 0).r,
+                             textureLoad(original, vec2i(0), 0).g,
+                             textureLoad(previous, vec2i(0), 0).b, 1);
+            }
+        "#;
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = size(DevicePixels(8), DevicePixels(4));
+        let bounds = Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            size(ScaledPixels(4.), ScaledPixels(4.)),
+        );
+        let child = Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: rgb(0x00ff00).into(),
+            ..Default::default()
+        };
+        let id = CanvasCaptureId(84);
+        let mut scene = Scene::default();
+        let start = scene.begin_canvas_capture();
+        scene.insert_primitive(child);
+        let stages = ["first", "second"]
+            .into_iter()
+            .map(|entry| CanvasEffectStage {
+                size: gpui::size(4, 4),
+                format: CanvasStageFormat::Rgba8Unorm,
+                shader_label: entry.into(),
+                metal_source: None,
+                wgsl_source: Some(shader.into()),
+                hlsl_source: None,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: entry.into(),
+                uniforms: Vec::new(),
+            })
+            .collect();
+        scene
+            .end_canvas_capture_with_resource_plan(
+                start,
+                id,
+                bounds,
+                ContentMask { bounds },
+                1.,
+                CanvasEffectChain {
+                    sampling: CanvasCaptureSampling::Base,
+                    stages,
+                    composite: CanvasEffectPass {
+                        id: CanvasEffectId(id.0),
+                        capture_id: id,
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        shader_label: "Canvas auxiliary composite".into(),
+                        metal_source: None,
+                        wgsl_source: Some(shader.into()),
+                        hlsl_source: None,
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "composite".into(),
+                        uniforms: Vec::new(),
+                        transparent_overlay: false,
+                    },
+                },
+                CanvasEffectResources {
+                    auxiliary_stage: Some(0),
+                    ..Default::default()
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(image.get_pixel(1, 1).0, [255, 255, 255, 255]);
+        assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
         Ok(())
     }
 
