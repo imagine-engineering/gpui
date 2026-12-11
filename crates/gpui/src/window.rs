@@ -5469,9 +5469,25 @@ impl Window {
         history: crate::CanvasFrameHistory,
         paint_children: impl FnOnce(&mut Self) -> R,
     ) -> Result<R, &'static str> {
-        self.paint_canvas_chain(id, bounds, Some(history), |window| {
+        self.paint_canvas_effect_chain_with_history_after(id, bounds, history, |window| {
             (paint_children(window), Some(chain))
         })
+    }
+
+    /// Paints the child once and chooses the retained-history chain using
+    /// metadata collected during its paint. Returning no chain retains the
+    /// ordinary child and does not submit a history step for this frame.
+    ///
+    /// See [`Self::paint_canvas_effect_chain_with_history`] for history bindings
+    /// and reset rules.
+    pub fn paint_canvas_effect_chain_with_history_after<R>(
+        &mut self,
+        id: crate::CanvasCaptureId,
+        bounds: Bounds<Pixels>,
+        history: crate::CanvasFrameHistory,
+        paint_children: impl FnOnce(&mut Self) -> (R, Option<crate::CanvasEffectChain>),
+    ) -> Result<R, &'static str> {
+        self.paint_canvas_chain(id, bounds, Some(history), paint_children)
     }
 
     fn paint_canvas_chain<R>(
