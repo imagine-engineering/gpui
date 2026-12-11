@@ -313,6 +313,8 @@ pub struct CanvasEffectResources {
     pub shader_buffer: Option<CanvasShaderBuffer>,
     /// Optional geometry for one intermediate stage.
     pub mesh: Option<CanvasMeshDraw>,
+    /// Geometry for other intermediate stages. Each stage can draw one mesh.
+    pub additional_meshes: Vec<CanvasMeshDraw>,
     /// Scratch stage whose output is sampled through a generated mip chain.
     pub mipmapped_stage: Option<usize>,
     /// Earlier stage available to later fragment passes as a separate input.
@@ -357,6 +359,8 @@ pub struct CanvasCaptureRange {
     pub shader_buffer: Option<CanvasShaderBuffer>,
     /// Optional triangle geometry for one intermediate stage.
     pub mesh: Option<CanvasMeshDraw>,
+    /// Geometry for other intermediate stages.
+    pub additional_meshes: Vec<CanvasMeshDraw>,
     /// Scratch stage that generates lower levels before the next pass.
     pub mipmapped_stage: Option<usize>,
     /// Output retained for separate sampling by later stages and the composite.
@@ -368,6 +372,17 @@ pub struct CanvasCaptureRange {
 }
 
 impl CanvasCaptureRange {
+    fn mesh_draws(&self) -> impl Iterator<Item = CanvasMeshDraw> + '_ {
+        self.mesh
+            .into_iter()
+            .chain(self.additional_meshes.iter().copied())
+    }
+
+    /// Instanced geometry assigned to a particular intermediate stage.
+    pub fn mesh_for_stage(&self, stage: usize) -> Option<CanvasMeshDraw> {
+        self.mesh_draws().find(|mesh| mesh.stage == stage)
+    }
+
     /// Separate bindings from earlier stages, with the usual global auxiliary
     /// selection when no per-pass inputs were supplied.
     pub fn inputs_for_pass(&self, pass: usize) -> [Option<usize>; 2] {
@@ -436,16 +451,15 @@ impl CanvasCaptureRange {
             )?)?,
             None => bytes,
         };
-        if let Some(mesh) = self.mesh.filter(|mesh| mesh.depth) {
-            let extent = self.stages.get(mesh.stage)?.size;
-            bytes.checked_add(
-                (extent.width as usize)
+        self.mesh_draws()
+            .filter(|mesh| mesh.depth)
+            .try_fold(bytes, |total, mesh| {
+                let extent = self.stages.get(mesh.stage)?.size;
+                let depth_bytes = (extent.width as usize)
                     .checked_mul(extent.height as usize)?
-                    .checked_mul(4)?,
-            )
-        } else {
-            Some(bytes)
-        }
+                    .checked_mul(4)?;
+                total.checked_add(depth_bytes)
+            })
     }
 }
 
@@ -736,6 +750,7 @@ impl Scene {
             history: resources.history,
             shader_buffer: resources.shader_buffer,
             mesh: resources.mesh,
+            additional_meshes: resources.additional_meshes,
             mipmapped_stage: resources.mipmapped_stage,
             auxiliary_stage: resources.auxiliary_stage,
             pass_inputs: resources.pass_inputs,
@@ -822,16 +837,24 @@ impl Scene {
         {
             return Err("empty Canvas shader buffer");
         }
-        if let Some(mesh) = capture.mesh {
+        let mut mesh_stages = 0_u16;
+        let mut mesh_work = 0_u64;
+        for mesh in capture.mesh_draws() {
             if mesh.stage >= capture.stages.len() {
                 return Err("invalid Canvas mesh stage");
             }
+            let stage = 1 << mesh.stage;
+            if mesh_stages & stage != 0 {
+                return Err("Canvas mesh stages must be unique");
+            }
+            mesh_stages |= stage;
             // Bound shader work without losing exact float32 mesh/instance indexing.
-            let work = u64::from(mesh.vertices) * u64::from(mesh.instances);
+            mesh_work =
+                mesh_work.saturating_add(u64::from(mesh.vertices) * u64::from(mesh.instances));
             if mesh.vertices == 0
                 || mesh.vertices % 3 != 0
                 || mesh.instances == 0
-                || work > (1 << f32::MANTISSA_DIGITS)
+                || mesh_work > (1 << f32::MANTISSA_DIGITS)
             {
                 return Err("invalid Canvas mesh draw extent");
             }
@@ -2329,7 +2352,7 @@ mod tests {
         };
         let mut scene = Scene::default();
         scene.insert_primitive(quad(0.));
-        let register = |scene: &mut Scene, chain, mesh| {
+        let register = |scene: &mut Scene, chain, mesh, additional_meshes| {
             scene.end_canvas_capture_with_resource_plan(
                 0,
                 id,
@@ -2339,6 +2362,7 @@ mod tests {
                 chain,
                 CanvasEffectResources {
                     mesh: Some(mesh),
+                    additional_meshes,
                     ..Default::default()
                 },
             )
@@ -2354,7 +2378,8 @@ mod tests {
             register(
                 &mut scene,
                 chain.clone(),
-                CanvasMeshDraw { stage: 1, ..mesh }
+                CanvasMeshDraw { stage: 1, ..mesh },
+                Vec::new(),
             ),
             Err("invalid Canvas mesh stage"),
         );
@@ -2365,7 +2390,8 @@ mod tests {
                 CanvasMeshDraw {
                     vertices: 4,
                     ..mesh
-                }
+                },
+                Vec::new(),
             ),
             Err("invalid Canvas mesh draw extent"),
         );
@@ -2377,23 +2403,38 @@ mod tests {
                     vertices: 6,
                     instances: 3_000_000,
                     ..mesh
-                }
+                },
+                Vec::new(),
             ),
             Err("invalid Canvas mesh draw extent"),
         );
         assert_eq!(
-            register(&mut scene, chain.clone(), mesh),
+            register(&mut scene, chain.clone(), mesh, Vec::new()),
             Err("canvas capture allocation exceeds backend byte budget"),
         );
         chain.stages[0].size = size(8, 8);
-        register(&mut scene, chain, mesh).unwrap();
+        chain.stages.push(CanvasEffectStage {
+            size: size(4, 2),
+            ..chain.stages[0].clone()
+        });
+        assert_eq!(
+            register(&mut scene, chain.clone(), mesh, vec![mesh]),
+            Err("Canvas mesh stages must be unique"),
+        );
+        let second_mesh = CanvasMeshDraw { stage: 1, ..mesh };
+        register(&mut scene, chain, mesh, vec![second_mesh]).unwrap();
         scene.finish();
 
         let mut replay = Scene::default();
         replay.replay(0..scene.len(), &scene);
         let capture = &replay.canvas_captures()[0];
-        assert_eq!(capture.mesh, Some(mesh));
-        assert_eq!(capture.additional_gpu_bytes(), Some(8 * 8 * (4 + 4)));
+        assert_eq!(capture.mesh_for_stage(0), Some(mesh));
+        assert_eq!(capture.mesh_for_stage(1), Some(second_mesh));
+        assert_eq!(capture.mesh_for_stage(2), None);
+        assert_eq!(
+            capture.additional_gpu_bytes(),
+            Some((8 * 8 + 4 * 2) * (4 + 4))
+        );
     }
 
     #[test]

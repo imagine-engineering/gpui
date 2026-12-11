@@ -5566,7 +5566,8 @@ impl Window {
         let readback = resources.readback.clone();
         let register = if (!chain.stages.is_empty()
             || resources.shader_buffer.is_some()
-            || resources.mesh.is_some())
+            || resources.mesh.is_some()
+            || !resources.additional_meshes.is_empty())
             && !matches!(
                 self.canvas_capabilities().backend,
                 crate::CanvasBackendKind::Metal

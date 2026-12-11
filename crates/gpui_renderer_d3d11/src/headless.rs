@@ -538,10 +538,12 @@ mod tests {
             gpui::size(gpui::ScaledPixels(8.), gpui::ScaledPixels(8.)),
         );
         let id = CanvasCaptureId(1);
-        for (depth, blend, expected) in [
-            (true, false, [128, 0, 0, 255]),
-            (false, false, [0, 0, 128, 255]),
-            (false, true, [64, 0, 128, 255]),
+        for (depth, blend, mesh_count, expected) in [
+            (true, false, 1, [128, 0, 0, 255]),
+            (false, false, 1, [0, 0, 128, 255]),
+            (false, true, 1, [64, 0, 128, 255]),
+            (false, false, 2, [0, 0, 128, 255]),
+            (false, true, 2, [64, 0, 128, 255]),
         ] {
             let mut scene = Scene::default();
             let start = scene.begin_canvas_capture();
@@ -560,17 +562,20 @@ mod tests {
                     1.,
                     CanvasEffectChain {
                         sampling: CanvasCaptureSampling::Base,
-                        stages: vec![CanvasEffectStage {
-                            size: gpui::size(8, 8),
-                            format: CanvasStageFormat::Rgba16Float,
-                            shader_label: "Canvas instanced mesh".into(),
-                            metal_source: None,
-                            wgsl_source: None,
-                            hlsl_source: Some(shader.into()),
-                            vertex_entry: "vs_main".into(),
-                            fragment_entry: "fs_mesh".into(),
-                            uniforms: Vec::new(),
-                        }],
+                        stages: vec![
+                            CanvasEffectStage {
+                                size: gpui::size(8, 8),
+                                format: CanvasStageFormat::Rgba16Float,
+                                shader_label: "Canvas instanced mesh".into(),
+                                metal_source: None,
+                                wgsl_source: None,
+                                hlsl_source: Some(shader.into()),
+                                vertex_entry: "vs_main".into(),
+                                fragment_entry: "fs_mesh".into(),
+                                uniforms: Vec::new(),
+                            };
+                            mesh_count
+                        ],
                         composite: CanvasEffectPass {
                             id: CanvasEffectId(id.0),
                             capture_id: id,
@@ -591,9 +596,20 @@ mod tests {
                             stage: 0,
                             vertices: 3,
                             instances: 2,
-                            depth,
+                            depth: depth || mesh_count > 1,
                             blend,
                         }),
+                        additional_meshes: if mesh_count == 2 {
+                            vec![CanvasMeshDraw {
+                                stage: 1,
+                                vertices: 3,
+                                instances: 2,
+                                depth,
+                                blend,
+                            }]
+                        } else {
+                            Vec::new()
+                        },
                         ..Default::default()
                     },
                 )

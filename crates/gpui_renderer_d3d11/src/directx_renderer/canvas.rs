@@ -405,7 +405,7 @@ impl CanvasDirectXState {
                     }),
                     sampler,
                     shader_buffer: shader_buffer.as_ref(),
-                    mesh: capture.mesh.filter(|mesh| mesh.stage == index),
+                    mesh: capture.mesh_for_stage(index),
                 },
             )?;
             source = if let Some(sample) = &target.mip_sample {
