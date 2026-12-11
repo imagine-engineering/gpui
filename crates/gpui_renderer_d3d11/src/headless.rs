@@ -679,6 +679,87 @@ mod tests {
     }
 
     #[test]
+    fn canvas_d3d11_generates_scratch_stage_mipmaps() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasStageFormat,
+        };
+        let shader = r#"
+            Texture2D<float4> stage : register(t0);
+            SamplerState linearSampler : register(s0);
+            float4 vs_main(uint index : SV_VertexID) : SV_Position {
+                const float2 positions[] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(positions[index], 0, 1);
+            }
+            float4 stripes(float4 position : SV_Position) : SV_Target0 {
+                return uint(position.x) % 2u == 0u ? float4(254.0 / 255.0, 0, 0, 1) : float4(0, 0, 254.0 / 255.0, 1);
+            }
+            float4 sample_stage() : SV_Target0 {
+                return stage.SampleLevel(linearSampler, float2(0.125, 0.125), 1.0);
+            }
+        "#;
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let viewport = device_size(8, 4);
+        let child = solid_quad(0., 0., 4., 4., gpui::rgb(0x00ff00).into());
+        let bounds = child.bounds;
+        let id = CanvasCaptureId(83);
+        for format in [
+            CanvasStageFormat::Rgba8Unorm,
+            CanvasStageFormat::Rgba16Float,
+        ] {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(child);
+            scene
+                .end_canvas_capture_with_resource_plan(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Mipmapped,
+                        stages: vec![CanvasEffectStage {
+                            size: gpui::size(4, 4),
+                            format,
+                            shader_label: "Canvas stage mip stripes".into(),
+                            metal_source: None,
+                            wgsl_source: None,
+                            hlsl_source: Some(shader.into()),
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "stripes".into(),
+                            uniforms: Vec::new(),
+                        }],
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas stage mip sample".into(),
+                            metal_source: None,
+                            wgsl_source: None,
+                            hlsl_source: Some(shader.into()),
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "sample_stage".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                    CanvasEffectResources {
+                        mipmapped_stage: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, viewport)?;
+            assert_eq!(image.get_pixel(1, 1).0, [127, 0, 127, 255], "{format:?}");
+            assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn canvas_d3d11_history_advances_once_per_step_and_resets_on_absence() -> Result<()> {
         use gpui::{
             CanvasCaptureId, CanvasCaptureSampling, CanvasEffectId, CanvasEffectPass,

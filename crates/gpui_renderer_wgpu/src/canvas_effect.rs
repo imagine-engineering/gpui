@@ -35,32 +35,31 @@ fn stage_format(stage: &CanvasEffectStage) -> wgpu::TextureFormat {
     }
 }
 
-type CanvasStageTarget = (wgpu::Texture, wgpu::TextureView);
-
-fn stage_target_matches(target: &CanvasStageTarget, stage: &CanvasEffectStage) -> bool {
-    target.0.width() == stage.size.width
-        && target.0.height() == stage.size.height
-        && target.0.format() == stage_format(stage)
+fn stage_target_matches(
+    target: &CaptureTexture,
+    stage: &CanvasEffectStage,
+    sampling: CanvasCaptureSampling,
+) -> bool {
+    target.texture.width() == stage.size.width
+        && target.texture.height() == stage.size.height
+        && target.texture.format() == stage_format(stage)
+        && target.texture.mip_level_count()
+            == sampling.mip_levels(stage.size.width, stage.size.height)
 }
 
-fn make_stage_target(device: &wgpu::Device, stage: &CanvasEffectStage) -> CanvasStageTarget {
-    let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Canvas stage output"),
-        size: wgpu::Extent3d {
-            width: stage.size.width,
-            height: stage.size.height,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: stage_format(stage),
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
-        texture_binding_view_dimension: None,
-    });
-    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-    (texture, view)
+fn make_stage_target(
+    device: &wgpu::Device,
+    stage: &CanvasEffectStage,
+    sampling: CanvasCaptureSampling,
+) -> CaptureTexture {
+    CaptureTexture::new(
+        device,
+        "Canvas stage output",
+        stage.size.width,
+        stage.size.height,
+        stage_format(stage),
+        sampling.mip_levels(stage.size.width, stage.size.height),
+    )
 }
 
 pub(super) struct CanvasEffects {
@@ -69,9 +68,9 @@ pub(super) struct CanvasEffects {
     layout_with_buffer: Option<wgpu::BindGroupLayout>,
     pipelines: FxHashMap<PipelineKey, Option<wgpu::RenderPipeline>>,
     target: Option<CaptureTexture>,
-    stages: Vec<CanvasStageTarget>,
-    histories: FxHashMap<CanvasCaptureId, CanvasHistoryPair<CanvasStageTarget>>,
-    mip_pipeline: Option<wgpu::RenderPipeline>,
+    stages: Vec<CaptureTexture>,
+    histories: FxHashMap<CanvasCaptureId, CanvasHistoryPair<CaptureTexture>>,
+    mip_pipelines: FxHashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
 }
 
 #[derive(Clone)]
@@ -79,6 +78,46 @@ struct CaptureTexture {
     texture: wgpu::Texture,
     levels: Vec<wgpu::TextureView>,
     sample_view: wgpu::TextureView,
+}
+
+impl CaptureTexture {
+    fn new(
+        device: &wgpu::Device,
+        label: &str,
+        width: u32,
+        height: u32,
+        format: wgpu::TextureFormat,
+        mip_levels: u32,
+    ) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mip_levels,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        Self {
+            levels: (0..mip_levels)
+                .map(|level| {
+                    texture.create_view(&wgpu::TextureViewDescriptor {
+                        base_mip_level: level,
+                        mip_level_count: Some(1),
+                        ..Default::default()
+                    })
+                })
+                .collect(),
+            sample_view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
+            texture,
+        }
+    }
 }
 
 fn canvas_bind_group_layout(device: &wgpu::Device, with_buffer: bool) -> wgpu::BindGroupLayout {
@@ -169,7 +208,7 @@ impl CanvasEffects {
             target: None,
             stages: Vec::new(),
             histories: FxHashMap::default(),
-            mip_pipeline: None,
+            mip_pipelines: FxHashMap::default(),
         }
     }
 
@@ -268,22 +307,22 @@ impl CanvasEffects {
     fn stage_targets(
         &mut self,
         device: &wgpu::Device,
-        stages: &[&CanvasEffectStage],
-    ) -> Vec<wgpu::TextureView> {
+        stages: &[(&CanvasEffectStage, CanvasCaptureSampling)],
+    ) -> Vec<CaptureTexture> {
         if self.stages.len() != stages.len()
             || self
                 .stages
                 .iter()
                 .zip(stages)
-                .any(|(target, stage)| !stage_target_matches(target, stage))
+                .any(|(target, (stage, sampling))| !stage_target_matches(target, stage, *sampling))
         {
             self.stages.clear();
             self.stages = stages
                 .iter()
-                .map(|stage| make_stage_target(device, stage))
+                .map(|(stage, sampling)| make_stage_target(device, stage, *sampling))
                 .collect();
         }
-        self.stages.iter().map(|(_, view)| view.clone()).collect()
+        self.stages.clone()
     }
 
     fn prepare_histories(
@@ -306,7 +345,7 @@ impl CanvasEffects {
                 .ok_or_else(|| anyhow::anyhow!("missing WGPU Canvas history stage"))?;
             if let Some(pair) = self.histories.get_mut(&capture.id)
                 && pair.accepts(history)
-                && stage_target_matches(&pair.current, stage)
+                && stage_target_matches(&pair.current, stage, CanvasCaptureSampling::Base)
             {
                 pair.select_step(history.step);
                 continue;
@@ -317,8 +356,8 @@ impl CanvasEffects {
                 capture.id,
                 CanvasHistoryPair::new(
                     history,
-                    make_stage_target(device, stage),
-                    make_stage_target(device, stage),
+                    make_stage_target(device, stage, CanvasCaptureSampling::Base),
+                    make_stage_target(device, stage, CanvasCaptureSampling::Base),
                 ),
             );
         }
@@ -341,34 +380,14 @@ impl CanvasEffects {
         {
             return capture.clone();
         }
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Canvas subtree target"),
-            size: wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: mip_levels,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
+        let capture = CaptureTexture::new(
+            device,
+            "Canvas subtree target",
+            width,
+            height,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let capture = CaptureTexture {
-            levels: (0..mip_levels)
-                .map(|level| {
-                    texture.create_view(&wgpu::TextureViewDescriptor {
-                        base_mip_level: level,
-                        mip_level_count: Some(1),
-                        ..Default::default()
-                    })
-                })
-                .collect(),
-            sample_view: texture.create_view(&wgpu::TextureViewDescriptor::default()),
-            texture,
-        };
+            mip_levels,
+        );
         self.target = Some(capture.clone());
         capture
     }
@@ -378,8 +397,9 @@ impl CanvasEffects {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
     ) -> wgpu::RenderPipeline {
-        self.mip_pipeline
-            .get_or_insert_with(|| {
+        self.mip_pipelines
+            .entry(format)
+            .or_insert_with(|| {
                 let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                     label: Some("Canvas mipmap shader"),
                     source: wgpu::ShaderSource::Wgsl(MIP_SHADER.into()),
@@ -602,7 +622,7 @@ impl WgpuRendererCore {
         let ranges = scene.canvas_captures();
         let stages: Vec<_> = ranges
             .iter()
-            .flat_map(CanvasCaptureRange::scratch_stages)
+            .flat_map(CanvasCaptureRange::scratch_stages_with_sampling)
             .collect();
         let total_bytes = target_bytes.and_then(|target_bytes| {
             ranges.iter().try_fold(target_bytes, |total, capture| {
@@ -679,7 +699,16 @@ impl WgpuRendererCore {
             effects.release_scratch();
             return Ok(false);
         }
-        let stage_views = effects.stage_targets(&device, &stages);
+        let stage_targets = effects.stage_targets(&device, &stages);
+        let mut stage_mip_pipelines = FxHashMap::default();
+        for target in &stage_targets {
+            if target.levels.len() > 1 {
+                let format = target.texture.format();
+                stage_mip_pipelines
+                    .entry(format)
+                    .or_insert_with(|| effects.mip_pipeline(&device, format));
+            }
+        }
         let captures = effects.capture_texture(&device, width, height, format, mip_levels);
         let base_view = &captures.levels[0];
         let mip_pipeline = (mip_levels > 1).then(|| effects.mip_pipeline(&device, format));
@@ -694,7 +723,7 @@ impl WgpuRendererCore {
         let mut stage_offset = 0;
         for (capture, pipelines) in scene.canvas_captures().iter().zip(pipelines) {
             let scratch_count = capture.stages.len() - usize::from(capture.history.is_some());
-            let mut targets = stage_views[stage_offset..stage_offset + scratch_count].iter();
+            let mut targets = stage_targets[stage_offset..stage_offset + scratch_count].iter();
             stage_offset += scratch_count;
             let Some((composite, intermediate)) = pipelines else {
                 continue;
@@ -768,14 +797,14 @@ impl WgpuRendererCore {
                 },
                 sampler: &sampler,
                 capture: sampled,
-                history: history.map(|pair| &pair.previous.1),
+                history: history.map(|pair| &pair.previous.levels[0]),
                 shader_buffer: shader_buffer.as_ref(),
             };
             let mut source = sampled;
             for (index, (stage, pipeline)) in capture.stages.iter().zip(&intermediate).enumerate() {
                 let target = if capture.is_history_stage(index) {
                     history
-                        .map(|pair| &pair.current.1)
+                        .map(|pair| &pair.current)
                         .ok_or_else(|| anyhow::anyhow!("missing WGPU Canvas history output"))?
                 } else {
                     targets
@@ -803,7 +832,7 @@ impl WgpuRendererCore {
                 });
                 draw.draw(
                     &mut encoder,
-                    target,
+                    &target.levels[0],
                     source,
                     pipeline,
                     &stage.uniforms,
@@ -811,7 +840,11 @@ impl WgpuRendererCore {
                     mesh,
                     depth.as_ref(),
                 );
-                source = target;
+                if target.levels.len() > 1 {
+                    let mip_pipeline = &stage_mip_pipelines[&target.texture.format()];
+                    encode_mipmaps(&device, &mut encoder, mip_pipeline, &sampler, target);
+                }
+                source = &target.sample_view;
             }
             draw.draw(
                 &mut encoder,
@@ -1058,6 +1091,95 @@ mod tests {
                     .0,
                 pixel
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_wgpu_generates_scratch_stage_mipmaps() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasStageFormat,
+        };
+        let shader = r#"
+            @group(0) @binding(1) var stage: texture_2d<f32>;
+            @group(0) @binding(2) var linearSampler: sampler;
+            @vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+                let positions = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+                return vec4f(positions[index], 0, 1);
+            }
+            @fragment fn stripes(@builtin(position) position: vec4f) -> @location(0) vec4f {
+                return select(vec4f(0, 0, 254.0 / 255.0, 1), vec4f(254.0 / 255.0, 0, 0, 1), u32(position.x) % 2u == 0u);
+            }
+            @fragment fn sample_stage() -> @location(0) vec4f {
+                return textureSampleLevel(stage, linearSampler, vec2f(0.125), 1.0);
+            }
+        "#;
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = size(DevicePixels(8), DevicePixels(4));
+        let bounds = Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            size(ScaledPixels(4.), ScaledPixels(4.)),
+        );
+        let child = Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: rgb(0x00ff00).into(),
+            ..Default::default()
+        };
+        let id = CanvasCaptureId(83);
+        for format in [
+            CanvasStageFormat::Rgba8Unorm,
+            CanvasStageFormat::Rgba16Float,
+        ] {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(child);
+            scene
+                .end_canvas_capture_with_resource_plan(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Mipmapped,
+                        stages: vec![CanvasEffectStage {
+                            size: gpui::size(4, 4),
+                            format,
+                            shader_label: "Canvas stage mip stripes".into(),
+                            metal_source: None,
+                            wgsl_source: Some(shader.into()),
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "stripes".into(),
+                            uniforms: Vec::new(),
+                        }],
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas stage mip sample".into(),
+                            metal_source: None,
+                            wgsl_source: Some(shader.into()),
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "sample_stage".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                    CanvasEffectResources {
+                        mipmapped_stage: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, viewport)?;
+            assert_eq!(image.get_pixel(1, 1).0, [127, 0, 127, 255], "{format:?}");
+            assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
         }
         Ok(())
     }

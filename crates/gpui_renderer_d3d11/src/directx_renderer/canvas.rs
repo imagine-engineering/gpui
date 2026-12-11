@@ -124,19 +124,19 @@ impl CanvasDirectXState {
         }
         let stages: Vec<_> = captures
             .iter()
-            .flat_map(CanvasCaptureRange::scratch_stages)
+            .flat_map(CanvasCaptureRange::scratch_stages_with_sampling)
             .collect();
         if self.stages.len() != stages.len()
             || self
                 .stages
                 .iter()
                 .zip(&stages)
-                .any(|(target, stage)| !stage_target_matches(target, stage))
+                .any(|(target, (stage, sampling))| !stage_target_matches(target, stage, *sampling))
         {
             self.stages.clear();
             self.stages = stages
                 .iter()
-                .map(|stage| create_stage_target(device, stage))
+                .map(|(stage, sampling)| create_stage_target(device, stage, *sampling))
                 .collect::<Result<_>>()?;
         }
         self.histories.retain(|id, _| {
@@ -154,7 +154,7 @@ impl CanvasDirectXState {
                 .context("missing Direct3D Canvas history stage")?;
             if let Some(entry) = self.histories.get_mut(&capture.id)
                 && entry.targets.accepts(history)
-                && stage_target_matches(&entry.targets.current, stage)
+                && stage_target_matches(&entry.targets.current, stage, CanvasCaptureSampling::Base)
             {
                 entry.targets.select_step(history.step);
                 continue;
@@ -165,8 +165,8 @@ impl CanvasDirectXState {
                 CanvasDirectXHistory {
                     targets: CanvasHistoryPair::new(
                         history,
-                        create_stage_target(device, stage)?,
-                        create_stage_target(device, stage)?,
+                        create_stage_target(device, stage, CanvasCaptureSampling::Base)?,
+                        create_stage_target(device, stage, CanvasCaptureSampling::Base)?,
                     ),
                     clear_previous: true,
                 },
@@ -303,7 +303,17 @@ impl CanvasDirectXState {
                     mesh: capture.mesh.filter(|mesh| mesh.stage == index),
                 },
             )?;
-            source = target.sample.clone();
+            source = if let Some(sample) = &target.mip_sample {
+                // SAFETY: The scratch target is no longer bound for writing when
+                // the runtime generates its mip levels.
+                unsafe {
+                    devices.device_context.OMSetRenderTargets(None, None);
+                    devices.device_context.GenerateMips(sample);
+                }
+                sample.clone()
+            } else {
+                target.sample.clone()
+            };
         }
         self.draw(
             devices,
@@ -491,19 +501,33 @@ fn stage_format(stage: &CanvasEffectStage) -> DXGI_FORMAT {
     }
 }
 
-fn stage_target_matches(target: &CanvasTarget, stage: &CanvasEffectStage) -> bool {
+fn stage_target_matches(
+    target: &CanvasTarget,
+    stage: &CanvasEffectStage,
+    sampling: CanvasCaptureSampling,
+) -> bool {
     target.dimensions == (stage.size.width, stage.size.height)
         && target.format == stage_format(stage)
+        && target.mip_sample.is_some()
+            == (sampling.mip_levels(stage.size.width, stage.size.height) > 1)
 }
 
-fn create_stage_target(device: &ID3D11Device, stage: &CanvasEffectStage) -> Result<CanvasTarget> {
-    create_target(
-        device,
-        stage.size.width,
-        stage.size.height,
-        1,
-        stage_format(stage),
-    )
+fn create_stage_target(
+    device: &ID3D11Device,
+    stage: &CanvasEffectStage,
+    sampling: CanvasCaptureSampling,
+) -> Result<CanvasTarget> {
+    let format = stage_format(stage);
+    let mips = sampling.mip_levels(stage.size.width, stage.size.height);
+    if mips > 1 {
+        // SAFETY: The selected target format is a valid Direct3D format.
+        let support = unsafe { device.CheckFormatSupport(format)? };
+        ensure!(
+            support & D3D11_FORMAT_SUPPORT_MIP_AUTOGEN.0 as u32 != 0,
+            "Canvas stage format does not support Direct3D mipmaps"
+        );
+    }
+    create_target(device, stage.size.width, stage.size.height, mips, format)
 }
 
 fn create_target(

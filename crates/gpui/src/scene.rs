@@ -312,6 +312,8 @@ pub struct CanvasEffectResources {
     pub shader_buffer: Option<CanvasShaderBuffer>,
     /// Optional geometry for one intermediate stage.
     pub mesh: Option<CanvasMeshDraw>,
+    /// Scratch stage whose output is sampled through a generated mip chain.
+    pub mipmapped_stage: Option<usize>,
 }
 
 /// Recorded subtree operation range captured offscreen and composited through an effect pass.
@@ -339,6 +341,8 @@ pub struct CanvasCaptureRange {
     pub shader_buffer: Option<CanvasShaderBuffer>,
     /// Optional triangle geometry for one intermediate stage.
     pub mesh: Option<CanvasMeshDraw>,
+    /// Scratch stage that generates lower levels before the next pass.
+    pub mipmapped_stage: Option<usize>,
 }
 
 impl CanvasCaptureRange {
@@ -349,10 +353,27 @@ impl CanvasCaptureRange {
 
     /// The stages that can reuse transient scratch targets.
     pub fn scratch_stages(&self) -> impl Iterator<Item = &CanvasEffectStage> {
+        self.scratch_stages_with_sampling().map(|(stage, _)| stage)
+    }
+
+    /// Scratch targets together with the sampling levels each must allocate.
+    pub fn scratch_stages_with_sampling(
+        &self,
+    ) -> impl Iterator<Item = (&CanvasEffectStage, CanvasCaptureSampling)> {
         self.stages
             .iter()
             .enumerate()
-            .filter_map(|(index, stage)| (!self.is_history_stage(index)).then_some(stage))
+            .filter(|(index, _)| !self.is_history_stage(*index))
+            .map(|(index, stage)| (stage, self.stage_sampling(index)))
+    }
+
+    /// Sampling requested for this stage's texture.
+    pub fn stage_sampling(&self, index: usize) -> CanvasCaptureSampling {
+        if self.mipmapped_stage == Some(index) {
+            CanvasCaptureSampling::Mipmapped
+        } else {
+            CanvasCaptureSampling::Base
+        }
     }
 
     /// Texel bytes for scratch stages and both targets of a retained history pair.
@@ -362,7 +383,12 @@ impl CanvasCaptureRange {
             .enumerate()
             .try_fold(0_usize, |total, (index, stage)| {
                 let count = if self.is_history_stage(index) { 2 } else { 1 };
-                total.checked_add(stage.texture_bytes()?.checked_mul(count)?)
+                let bytes = self.stage_sampling(index).texture_bytes(
+                    stage.size.width,
+                    stage.size.height,
+                    stage.format.bytes_per_pixel() as u32,
+                )?;
+                total.checked_add(bytes.checked_mul(count)?)
             })
     }
 
@@ -644,7 +670,7 @@ impl Scene {
             CanvasEffectResources {
                 history,
                 shader_buffer,
-                mesh: None,
+                ..Default::default()
             },
         )
     }
@@ -673,6 +699,7 @@ impl Scene {
             history: resources.history,
             shader_buffer: resources.shader_buffer,
             mesh: resources.mesh,
+            mipmapped_stage: resources.mipmapped_stage,
         })
     }
 
@@ -714,6 +741,12 @@ impl Scene {
             .is_some_and(|history| history.stage >= capture.stages.len())
         {
             return Err("invalid Canvas history stage");
+        }
+        if capture
+            .mipmapped_stage
+            .is_some_and(|stage| stage >= capture.stages.len() || capture.is_history_stage(stage))
+        {
+            return Err("Canvas mipmaps require a scratch stage");
         }
         if capture
             .shader_buffer
@@ -2294,6 +2327,81 @@ mod tests {
         let capture = &replay.canvas_captures()[0];
         assert_eq!(capture.mesh, Some(mesh));
         assert_eq!(capture.additional_gpu_bytes(), Some(8 * 8 * (4 + 4)));
+    }
+
+    #[test]
+    fn canvas_stage_mipmaps_count_in_the_budget_and_survive_replay() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        let bounds = square(0.);
+        let mask = ContentMask { bounds };
+        let id = CanvasCaptureId(46);
+        let mut chain = CanvasEffectChain {
+            sampling: CanvasCaptureSampling::Base,
+            stages: Vec::new(),
+            composite: CanvasEffectPass {
+                id: CanvasEffectId(id.0),
+                capture_id: id,
+                bounds,
+                content_mask: mask.clone(),
+                shader_label: "mip composite".into(),
+                metal_source: None,
+                wgsl_source: None,
+                hlsl_source: None,
+                vertex_entry: "vertex".into(),
+                fragment_entry: "fragment".into(),
+                uniforms: Vec::new(),
+                transparent_overlay: false,
+            },
+        };
+        chain.stages.push(CanvasEffectStage {
+            size: size(8, 4),
+            format: CanvasStageFormat::Rgba8Unorm,
+            shader_label: "mip scratch".into(),
+            metal_source: None,
+            wgsl_source: None,
+            hlsl_source: None,
+            vertex_entry: "vertex".into(),
+            fragment_entry: "fragment".into(),
+            uniforms: Vec::new(),
+        });
+        let mut register = |stage, history| {
+            scene.end_canvas_capture_with_resource_plan(
+                0,
+                id,
+                bounds,
+                mask.clone(),
+                1.,
+                chain.clone(),
+                CanvasEffectResources {
+                    mipmapped_stage: Some(stage),
+                    history,
+                    ..Default::default()
+                },
+            )
+        };
+        assert_eq!(
+            register(1, None),
+            Err("Canvas mipmaps require a scratch stage")
+        );
+        assert_eq!(
+            register(
+                0,
+                Some(CanvasFrameHistory {
+                    stage: 0,
+                    generation: 1,
+                    step: 0
+                })
+            ),
+            Err("Canvas mipmaps require a scratch stage"),
+        );
+        register(0, None).unwrap();
+        scene.finish();
+        let mut replay = Scene::default();
+        replay.replay(0..scene.len(), &scene);
+        let capture = &replay.canvas_captures()[0];
+        assert_eq!(capture.stage_sampling(0), CanvasCaptureSampling::Mipmapped);
+        assert_eq!(capture.additional_gpu_bytes(), Some((32 + 8 + 2 + 1) * 4));
     }
 
     #[test]

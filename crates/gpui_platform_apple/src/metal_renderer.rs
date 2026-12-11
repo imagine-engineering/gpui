@@ -147,15 +147,19 @@ fn canvas_stage_format(stage: &CanvasEffectStage) -> MTLPixelFormat {
 fn canvas_stage_matches(
     target: &ProtocolObject<dyn MTLTexture>,
     stage: &CanvasEffectStage,
+    sampling: CanvasCaptureSampling,
 ) -> bool {
     target.width() == stage.size.width as usize
         && target.height() == stage.size.height as usize
         && target.pixelFormat() == canvas_stage_format(stage)
+        && target.mipmapLevelCount()
+            == sampling.mip_levels(stage.size.width, stage.size.height) as usize
 }
 
 fn canvas_stage_texture(
     device: &ProtocolObject<dyn MTLDevice>,
     stage: &CanvasEffectStage,
+    sampling: CanvasCaptureSampling,
 ) -> Result<Retained<ProtocolObject<dyn MTLTexture>>> {
     let desc = MTLTextureDescriptor::new();
     desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
@@ -164,6 +168,7 @@ fn canvas_stage_texture(
     unsafe {
         desc.setWidth(stage.size.width as usize);
         desc.setHeight(stage.size.height as usize);
+        desc.setMipmapLevelCount(sampling.mip_levels(stage.size.width, stage.size.height) as usize);
     }
     desc.setPixelFormat(canvas_stage_format(stage));
     device
@@ -294,19 +299,19 @@ impl CanvasMetalState {
     fn ensure_stage_targets(
         &mut self,
         device: &ProtocolObject<dyn MTLDevice>,
-        stages: &[&CanvasEffectStage],
+        stages: &[(&CanvasEffectStage, CanvasCaptureSampling)],
     ) -> Result<()> {
         if self.stage_targets.len() != stages.len()
             || self
                 .stage_targets
                 .iter()
                 .zip(stages)
-                .any(|(target, stage)| !canvas_stage_matches(target, stage))
+                .any(|(target, (stage, sampling))| !canvas_stage_matches(target, stage, *sampling))
         {
             self.stage_targets.clear();
             self.stage_targets = stages
                 .iter()
-                .map(|stage| canvas_stage_texture(device, stage))
+                .map(|(stage, sampling)| canvas_stage_texture(device, stage, *sampling))
                 .collect::<Result<Vec<_>>>()?;
         }
         self.diagnostics.live_targets += self.stage_targets.len();
@@ -333,7 +338,7 @@ impl CanvasMetalState {
                 .context("locating Canvas history stage")?;
             if let Some(entry) = self.histories.get_mut(&capture.id)
                 && entry.targets.accepts(history)
-                && canvas_stage_matches(&entry.targets.current, stage)
+                && canvas_stage_matches(&entry.targets.current, stage, CanvasCaptureSampling::Base)
             {
                 entry.targets.select_step(history.step);
                 continue;
@@ -344,8 +349,8 @@ impl CanvasMetalState {
                 CanvasMetalHistory {
                     targets: CanvasHistoryPair::new(
                         history,
-                        canvas_stage_texture(device, stage)?,
-                        canvas_stage_texture(device, stage)?,
+                        canvas_stage_texture(device, stage, CanvasCaptureSampling::Base)?,
+                        canvas_stage_texture(device, stage, CanvasCaptureSampling::Base)?,
                     ),
                     clear_previous: true,
                 },
@@ -1066,7 +1071,7 @@ impl MetalRenderer {
         let sampling: Vec<_> = captures.iter().map(|capture| capture.sampling).collect();
         let stages: Vec<_> = captures
             .iter()
-            .flat_map(CanvasCaptureRange::scratch_stages)
+            .flat_map(CanvasCaptureRange::scratch_stages_with_sampling)
             .collect();
         let additional_bytes = captures
             .iter()
@@ -1303,6 +1308,13 @@ impl MetalRenderer {
                                 mesh,
                                 depth.as_deref(),
                             )?;
+                            if target.mipmapLevelCount() > 1 {
+                                let blit = command_buffer
+                                    .blitCommandEncoder()
+                                    .context("creating a Canvas stage mipmap encoder")?;
+                                blit.generateMipmapsForTexture(target);
+                                blit.endEncoding();
+                            }
                             source = target;
                         }
                         encoder.draw(
@@ -3476,6 +3488,102 @@ mod tests {
         let diagnostics = renderer.canvas_diagnostics();
         assert_eq!(diagnostics.capture_alloc_bytes, 84);
         assert_eq!(diagnostics.readback_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_metal_generates_scratch_stage_mipmaps() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasStageFormat,
+        };
+        let shader = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 vs_main(uint index [[vertex_id]]) {
+                const float2 positions[] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(positions[index], 0, 1);
+            }
+            fragment float4 stripes(float4 position [[position]]) {
+                return uint(position.x) % 2u == 0u ? float4(254.0 / 255.0, 0, 0, 1) : float4(0, 0, 254.0 / 255.0, 1);
+            }
+            fragment float4 sample_stage(texture2d<float> stage [[texture(0)]], sampler linearSampler [[sampler(0)]]) {
+                return stage.sample(linearSampler, float2(0.125), level(1.0));
+            }
+        "#;
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let viewport = size(DevicePixels(8), DevicePixels(4));
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: size(ScaledPixels(4.), ScaledPixels(4.)),
+        };
+        let child = gpui::Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::rgb(0x00ff00).into(),
+            ..Default::default()
+        };
+        let id = CanvasCaptureId(83);
+        for format in [
+            CanvasStageFormat::Rgba8Unorm,
+            CanvasStageFormat::Rgba16Float,
+        ] {
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(child);
+            scene
+                .end_canvas_capture_with_resource_plan(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Mipmapped,
+                        stages: vec![CanvasEffectStage {
+                            size: gpui::size(4, 4),
+                            format,
+                            shader_label: "Canvas stage mip stripes".into(),
+                            metal_source: Some(shader.into()),
+                            wgsl_source: None,
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "stripes".into(),
+                            uniforms: Vec::new(),
+                        }],
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas stage mip sample".into(),
+                            metal_source: Some(shader.into()),
+                            wgsl_source: None,
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "sample_stage".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                    CanvasEffectResources {
+                        mipmapped_stage: Some(0),
+                        ..Default::default()
+                    },
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, viewport)?;
+            assert_eq!(image.get_pixel(1, 1).0, [127, 0, 127, 255], "{format:?}");
+            assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
+            let bytes = format.bytes_per_pixel();
+            assert_eq!(
+                renderer.canvas_diagnostics().capture_alloc_bytes,
+                172 + (16 + 4 + 1) * bytes
+            );
+            assert_eq!(renderer.canvas_diagnostics().readback_count, 0);
+        }
         Ok(())
     }
 
