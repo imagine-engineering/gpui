@@ -215,6 +215,10 @@ impl Element for NativeViewElement {
         window: &mut Window,
         _cx: &mut App,
     ) -> Option<Hitbox> {
+        if let Some(supported) = &mut window.canvas_preview_supported {
+            *supported = false;
+            return None;
+        }
         let state = &self.0.0;
         if state.window != window.handle {
             return None;

@@ -1135,7 +1135,17 @@ impl MetalRenderer {
         let tex_w = texture.width();
         let tex_h = texture.height();
         let device = self.device.clone();
-        let sampling: Vec<_> = captures.iter().map(|capture| capture.sampling).collect();
+        let mut sampling: Vec<_> = captures.iter().map(|capture| capture.sampling).collect();
+        let preview_indices: Vec<_> = captures
+            .iter()
+            .map(|capture| {
+                capture.preview.as_ref().map(|_| {
+                    let index = sampling.len();
+                    sampling.push(capture.sampling);
+                    index
+                })
+            })
+            .collect();
         let stages: Vec<_> = captures
             .iter()
             .flat_map(CanvasCaptureRange::scratch_stages_with_sampling)
@@ -1166,11 +1176,9 @@ impl MetalRenderer {
         let depth_texture = self.depth_texture_matching(texture)?;
         let mut surface_textures = Vec::new();
 
-        // 1. Render each captured subtree into its own private BGRA8Unorm texture.
-        for (idx, capture) in captures.iter().enumerate() {
-            let subscene = scene.build_subscene(capture.operation_range.clone());
-            let bindings = write_instances(&subscene, &mut writer)?;
-            let capture_tex = self.canvas_state.capture_targets[idx].clone();
+        let mut render_capture = |subscene: &Scene, index: usize| -> Result<()> {
+            let bindings = write_instances(subscene, &mut writer)?;
+            let capture_tex = self.canvas_state.capture_targets[index].clone();
             let encoder = new_command_encoder_with_load_action(
                 &command_buffer,
                 &capture_tex,
@@ -1185,7 +1193,7 @@ impl MetalRenderer {
                 },
             )?;
             self.encode_scene_batches(
-                &subscene,
+                subscene,
                 &bindings,
                 viewport_size,
                 &encoder,
@@ -1198,6 +1206,17 @@ impl MetalRenderer {
                     .context("encoding Canvas mipmaps")?;
                 blit.generateMipmapsForTexture(&capture_tex);
                 blit.endEncoding();
+            }
+            Ok(())
+        };
+        for (index, capture) in captures.iter().enumerate() {
+            render_capture(
+                &scene.build_subscene(capture.operation_range.clone()),
+                index,
+            )?;
+            if let (Some(preview), Some(preview_index)) = (&capture.preview, preview_indices[index])
+            {
+                render_capture(preview.scene(), preview_index)?;
             }
         }
 
@@ -1336,6 +1355,8 @@ impl MetalRenderer {
                             clear_canvas_history(&command_buffer, &entry.targets.previous)?;
                         }
                         let original = &*self.canvas_state.capture_targets[idx];
+                        let preview = preview_indices[idx]
+                            .map(|index| &*self.canvas_state.capture_targets[index]);
                         let mut encoder = CanvasMetalEncoder {
                             commands: &command_buffer,
                             sampler: &self.canvas_state.sampler,
@@ -1371,6 +1392,7 @@ impl MetalRenderer {
                             encoder.inputs = capture
                                 .inputs_for_pass(index)
                                 .map(|stage| stage.and_then(|index| outputs.get(index).copied()));
+                            encoder.inputs[1] = encoder.inputs[1].or(preview);
                             encoder.draw(
                                 target,
                                 source,
@@ -1404,6 +1426,7 @@ impl MetalRenderer {
                         encoder.inputs = capture
                             .inputs_for_pass(capture.stages.len())
                             .map(|stage| stage.and_then(|index| outputs.get(index).copied()));
+                        encoder.inputs[1] = encoder.inputs[1].or(preview);
                         encoder.draw(
                             texture,
                             source,
@@ -3808,6 +3831,93 @@ mod tests {
             assert_eq!(image.get_pixel(1, 1).0, [255, 255, 255, 255]);
             assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_metal_samples_an_independent_preview_without_replaying_it() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasPreviewScene, Quad,
+        };
+        let source = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 vs_main(uint i [[vertex_id]]) {
+                const float2 points[] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(points[i], 0, 1);
+            }
+            fragment float4 combine(float4 pos [[position]], texture2d<float> primary [[texture(0)]],
+                                    texture2d<float> preview [[texture(4)]], sampler linear [[sampler(0)]]) {
+                float2 uv = pos.xy / 8.0;
+                return float4(primary.sample(linear, uv, level(0)).r,
+                              preview.sample(linear, uv, level(1)).g, 0, 1);
+            }
+            "#;
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let viewport = size(DevicePixels(8), DevicePixels(8));
+        let bounds = Bounds::new(Point::default(), size(ScaledPixels(4.), ScaledPixels(4.)));
+        let panel = |rgb| Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::rgb(rgb).into(),
+            ..Default::default()
+        };
+        let mut secondary = Scene::default();
+        let preview = panel(0x00ff00);
+        secondary.insert_primitive(preview);
+        secondary.insert_primitive(Quad {
+            bounds: Bounds::new(
+                gpui::point(ScaledPixels(4.), ScaledPixels(0.)),
+                size(ScaledPixels(4.), ScaledPixels(8.)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(Point::default(), size(ScaledPixels(8.), ScaledPixels(8.))),
+            },
+            ..preview
+        });
+        let mut scene = Scene::default();
+        let start = scene.begin_canvas_capture();
+        scene.insert_primitive(panel(0xff0000));
+        let id = CanvasCaptureId(94);
+        scene
+            .end_canvas_capture_with_resource_plan(
+                start,
+                id,
+                bounds,
+                ContentMask { bounds },
+                1.,
+                CanvasEffectChain {
+                    sampling: CanvasCaptureSampling::Mipmapped,
+                    stages: vec![],
+                    composite: CanvasEffectPass {
+                        id: CanvasEffectId(id.0),
+                        capture_id: id,
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        shader_label: "Canvas preview sample".into(),
+                        metal_source: Some(source.into()),
+                        wgsl_source: None,
+                        hlsl_source: None,
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "combine".into(),
+                        uniforms: Vec::new(),
+                        transparent_overlay: false,
+                    },
+                },
+                CanvasEffectResources {
+                    preview: Some(
+                        CanvasPreviewScene::from_scene(secondary).map_err(anyhow::Error::msg)?,
+                    ),
+                    ..Default::default()
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(image.get_pixel(1, 1).0, [255, 255, 0, 255]);
+        assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
         Ok(())
     }
 

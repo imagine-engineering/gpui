@@ -223,6 +223,10 @@ impl A11y {
         self.active_this_frame
     }
 
+    pub(super) fn set_frame_active(&mut self, active: bool) -> bool {
+        std::mem::replace(&mut self.active_this_frame, active)
+    }
+
     pub(crate) fn set_focusable(&mut self, node_id: NodeId, focus_id: FocusId) {
         self.focus_ids.insert(node_id, focus_id);
     }

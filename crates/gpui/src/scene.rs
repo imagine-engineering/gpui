@@ -304,6 +304,35 @@ pub struct CanvasMeshDraw {
     pub blend: bool,
 }
 
+/// Visual-only paint of a second subtree, sampled separately from the active child.
+#[derive(Clone)]
+pub struct CanvasPreviewScene(std::sync::Arc<Scene>);
+
+impl CanvasPreviewScene {
+    /// Finishes an ordinary scene for use as a visual-only Canvas input.
+    pub fn from_scene(mut scene: Scene) -> Result<Self, &'static str> {
+        if !scene.canvas_captures.is_empty() || !scene.native_views.is_empty() {
+            return Err("Canvas preview requires ordinary GPUI paint without nested captures");
+        }
+        scene.finish();
+        Ok(Self(std::sync::Arc::new(scene)))
+    }
+
+    /// The finished, independent scene rendered by the Canvas backend.
+    pub fn scene(&self) -> &Scene {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for CanvasPreviewScene {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CanvasPreviewScene")
+            .field("operations", &self.0.paint_operation_count())
+            .finish()
+    }
+}
+
 /// Optional GPU resources and geometry attached to one live Canvas capture.
 #[derive(Clone, Debug, Default)]
 pub struct CanvasEffectResources {
@@ -330,6 +359,9 @@ pub struct CanvasEffectResources {
     /// second uses Metal texture 4, WGSL group 0 binding 7, or HLSL `t5`.
     /// This mapping replaces `auxiliary_stage` when provided.
     pub pass_inputs: Vec<[Option<usize>; 2]>,
+    /// Optional visual-only subtree bound in place of the second auxiliary
+    /// slot's default capture. Uses the capture's sampling levels.
+    pub preview: Option<CanvasPreviewScene>,
     /// Optional asynchronous read of one bounded RGBA8 scratch stage.
     pub readback: Option<crate::CanvasStageReadback>,
 }
@@ -367,6 +399,8 @@ pub struct CanvasCaptureRange {
     pub auxiliary_stage: Option<usize>,
     /// Earlier stage reads for each pass, including the final composite.
     pub pass_inputs: Vec<[Option<usize>; 2]>,
+    /// Independent visual-only subtree, if requested.
+    pub preview: Option<CanvasPreviewScene>,
     /// Optional asynchronous read of one bounded RGBA8 scratch stage.
     pub readback: Option<crate::CanvasStageReadback>,
 }
@@ -754,6 +788,7 @@ impl Scene {
             mipmapped_stage: resources.mipmapped_stage,
             auxiliary_stage: resources.auxiliary_stage,
             pass_inputs: resources.pass_inputs,
+            preview: resources.preview,
             readback: resources.readback,
         })
     }
@@ -862,7 +897,14 @@ impl Scene {
         let bytes = capture
             .sampling
             .texture_bytes(pw as u32, ph as u32, 4)
-            .and_then(|total| total.checked_add(capture.additional_gpu_bytes()?));
+            .and_then(|primary| {
+                let capture_size = if capture.preview.is_some() {
+                    primary.checked_mul(2)?
+                } else {
+                    primary
+                };
+                capture_size.checked_add(capture.additional_gpu_bytes()?)
+            });
         if !bytes.is_some_and(|bytes| bytes <= caps.max_capture_bytes) {
             return Err("canvas capture allocation exceeds backend byte budget");
         }

@@ -1059,6 +1059,12 @@ pub(crate) struct DeferredDraw {
     accessed_entities: FxHashSet<EntityId>,
 }
 
+/// Prepaint state for a visual-only Canvas preview of a GPUI subtree.
+pub struct CanvasPreview {
+    frame: Box<Frame>,
+    supported: bool,
+}
+
 pub(crate) struct Frame {
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
@@ -1534,6 +1540,7 @@ pub struct Window {
     last_atlas_scale_factor: f32,
     text_system: Rc<WindowTextSystem>,
     pub(crate) canvas_text: crate::canvas_text::CanvasTextState,
+    canvas_preview_supported: Option<bool>,
     glyph_cache: WindowGlyphCache,
     text_rendering_mode: Rc<Cell<TextRenderingMode>>,
     rem_size: Pixels,
@@ -2751,6 +2758,7 @@ impl Window {
             last_atlas_scale_factor: scale_factor,
             text_system,
             canvas_text: Default::default(),
+            canvas_preview_supported: None,
             glyph_cache: WindowGlyphCache::new(),
             text_rendering_mode: cx.text_rendering_mode.clone(),
             rem_size: px(16.),
@@ -3096,6 +3104,9 @@ impl Window {
 
     /// Remove focus from all elements within this context's window.
     pub fn blur(&mut self, cx: &mut App) {
+        if self.canvas_preview_supported.is_some() {
+            return;
+        }
         self.clear_pending_keystrokes(cx);
 
         if !self.focus_enabled {
@@ -5527,6 +5538,84 @@ impl Window {
         )
     }
 
+    /// Prepaints a visual-only subtree into a separate frame. Its hitboxes,
+    /// focus, deferred overlays, and accessibility nodes are private to the
+    /// preview. Drawn content must use ordinary GPUI primitives.
+    pub fn prepaint_canvas_preview(
+        &mut self,
+        cx: &mut App,
+        prepaint: impl FnOnce(&mut Self, &mut App),
+    ) -> CanvasPreview {
+        self.invalidator.debug_assert_prepaint();
+        let mut preview = CanvasPreview {
+            frame: Box::new(Frame::new(DispatchTree::new(
+                cx.keymap.clone(),
+                cx.actions.clone(),
+            ))),
+            supported: self.canvas_preview_supported.is_none(),
+        };
+        if preview.supported {
+            preview.frame.dispatch_tree.push_node();
+            self.with_canvas_preview(&mut preview, cx, prepaint);
+        }
+        preview
+    }
+
+    /// Records the matching paint into an independent GPU capture input. Use
+    /// the result as a Canvas effect's preview and paint the active subtree
+    /// with the ordinary capture closure.
+    pub fn paint_canvas_preview(
+        &mut self,
+        mut preview: CanvasPreview,
+        cx: &mut App,
+        paint: impl FnOnce(&mut Self, &mut App),
+    ) -> Result<crate::CanvasPreviewScene, &'static str> {
+        self.invalidator.debug_assert_paint();
+        if preview.supported && self.canvas_preview_supported.is_none() {
+            self.with_canvas_preview(&mut preview, cx, paint);
+        }
+        if !preview.supported || self.canvas_preview_supported.is_some() {
+            return Err("unsupported Canvas preview content");
+        }
+        let scene = crate::CanvasPreviewScene::from_scene(mem::take(&mut preview.frame.scene))?;
+        self.next_frame
+            .painted_images
+            .append(&mut preview.frame.painted_images);
+        Ok(scene)
+    }
+
+    fn with_canvas_preview(
+        &mut self,
+        preview: &mut CanvasPreview,
+        cx: &mut App,
+        draw: impl FnOnce(&mut Self, &mut App),
+    ) {
+        mem::swap(&mut self.next_frame, &mut *preview.frame);
+        let refreshing = mem::replace(&mut self.refreshing, true);
+        let a11y = self.a11y.set_frame_active(false);
+        let focus_enabled = mem::replace(&mut self.focus_enabled, false);
+        let focus = self.focus.take();
+        let hit_test = mem::take(&mut self.mouse_hit_test);
+        let captured = self.captured_hitbox.take();
+        let autoscroll = self.requested_autoscroll.take();
+        let long_press = self.long_press_capture.take();
+        self.canvas_preview_supported = Some(preview.supported);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| draw(self, cx)));
+        preview.supported = self.canvas_preview_supported.take().unwrap_or(false);
+        self.long_press_capture = long_press;
+        self.requested_autoscroll = autoscroll;
+        self.captured_hitbox = captured;
+        self.mouse_hit_test = hit_test;
+        self.focus = focus;
+        self.focus_enabled = focus_enabled;
+        self.a11y.set_frame_active(a11y);
+        self.refreshing = refreshing;
+        mem::swap(&mut self.next_frame, &mut *preview.frame);
+        if let Err(error) = result {
+            std::panic::resume_unwind(error);
+        }
+    }
+
     /// Paints the child once and runs the filter chain with its optional GPU resources.
     pub fn paint_canvas_effect_chain_with_resources<R>(
         &mut self,
@@ -5550,6 +5639,10 @@ impl Window {
     ) -> Result<R, &'static str> {
         self.invalidator.debug_assert_paint();
 
+        if let Some(supported) = &mut self.canvas_preview_supported {
+            *supported = false;
+            return Ok(paint_children(self).0);
+        }
         let scale_factor = self.scale_factor();
         let scaled_bounds = bounds.scale(scale_factor);
         let content_mask = self.snapped_content_mask();
@@ -5567,7 +5660,8 @@ impl Window {
         let register = if (!chain.stages.is_empty()
             || resources.shader_buffer.is_some()
             || resources.mesh.is_some()
-            || !resources.additional_meshes.is_empty())
+            || !resources.additional_meshes.is_empty()
+            || resources.preview.is_some())
             && !matches!(
                 self.canvas_capabilities().backend,
                 crate::CanvasBackendKind::Metal
@@ -8602,11 +8696,12 @@ impl Window {
     ) -> ((GlobalElementId, TypeId), Option<ElementStateBox>) {
         let key = (global_id.clone(), state_type);
         self.next_frame.accessed_element_states.push(key.clone());
-        let state = self
-            .next_frame
-            .element_states
-            .remove(&key)
-            .or_else(|| self.rendered_frame.element_states.remove(&key));
+        let state = self.next_frame.element_states.remove(&key).or_else(|| {
+            if self.canvas_preview_supported.is_some() {
+                return None;
+            }
+            self.rendered_frame.element_states.remove(&key)
+        });
         (key, state)
     }
 
@@ -9182,6 +9277,50 @@ mod tests {
         WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
         prelude::FluentBuilder as _, px, size,
     };
+
+    #[gpui::test]
+    fn canvas_preview_isolates_visual_paint_from_window_input(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        window
+            .update(cx, |_, window, cx| {
+                let active = cx.focus_handle();
+                let preview_focus = cx.focus_handle();
+                let bounds = Bounds::new(Point::default(), size(px(8.), px(8.)));
+                window.focus(&active, cx);
+                window.invalidator.set_phase(super::DrawPhase::Prepaint);
+                window.a11y.set_frame_active(true);
+                let active_hitbox = window.insert_hitbox(bounds, crate::HitboxBehavior::Normal);
+                window.capture_pointer(active_hitbox.id);
+
+                let preview = window.prepaint_canvas_preview(cx, |window, cx| {
+                    assert!(!window.a11y.is_active());
+                    assert!(window.focused(cx).is_none());
+                    window.focus(&preview_focus, cx);
+                    assert!(window.focused(cx).is_none());
+                    let preview_hitbox =
+                        window.insert_hitbox(bounds, crate::HitboxBehavior::BlockMouse);
+                    window.capture_pointer(preview_hitbox.id);
+                });
+                assert_eq!(window.next_frame.hitboxes.len(), 1);
+                assert_eq!(window.captured_hitbox(), Some(active_hitbox.id));
+                assert_eq!(window.focused(cx), Some(active));
+                assert!(window.a11y.is_active());
+
+                window.invalidator.set_phase(super::DrawPhase::Paint);
+                let preview = window
+                    .paint_canvas_preview(preview, cx, |window, _| {
+                        window.on_mouse_event(|_: &MouseDownEvent, _, _, _| {});
+                        window.paint_quad(crate::fill(bounds, crate::rgb(0x00ff00)));
+                    })
+                    .unwrap();
+                assert!(window.next_frame.mouse_listeners.is_empty());
+                assert_eq!(window.next_frame.scene.len(), 0);
+                assert_eq!(preview.scene().quads.len(), 1);
+                window.a11y.set_frame_active(false);
+                window.invalidator.set_phase(super::DrawPhase::None);
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     async fn test_focus_handle_release(cx: &mut TestAppContext) {

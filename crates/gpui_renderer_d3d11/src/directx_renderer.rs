@@ -578,6 +578,13 @@ impl D3D11Renderer {
                     self.render_primitives(&child, target, None)?;
                 }
                 self.render_primitives(&child, &capture_target, Some([0.; 4]))?;
+                if let Some(preview) = &capture.preview {
+                    self.render_primitives(
+                        preview.scene(),
+                        canvas.preview_target()?,
+                        Some([0.; 4]),
+                    )?;
+                }
                 let result = canvas.composite(
                     &devices,
                     target,

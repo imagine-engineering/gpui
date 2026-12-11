@@ -151,6 +151,7 @@ impl CanvasDirectXReadback {
 #[derive(Default)]
 pub(super) struct CanvasDirectXState {
     target: Option<CanvasTarget>,
+    preview: Option<CanvasTarget>,
     stages: Vec<CanvasTarget>,
     histories: HashMap<CanvasCaptureId, CanvasDirectXHistory>,
     pipelines: HashMap<(SharedString, SharedString, SharedString), Result<CanvasPipeline, String>>,
@@ -171,6 +172,7 @@ impl CanvasDirectXState {
 
     pub(super) fn release_target(&mut self) {
         self.target = None;
+        self.preview = None;
         self.stages.clear();
         self.histories.clear();
     }
@@ -184,9 +186,11 @@ impl CanvasDirectXState {
         captures: &[CanvasCaptureRange],
     ) -> Result<ID3D11RenderTargetView> {
         let limits = CanvasCapabilities::directx_default();
+        let has_preview = captures.iter().any(|capture| capture.preview.is_some());
         let total_bytes = sampling
             .texture_bytes(width, height, 4)
             .and_then(|capture_bytes| {
+                let capture_bytes = capture_bytes.checked_mul(if has_preview { 2 } else { 1 })?;
                 captures.iter().try_fold(capture_bytes, |total, capture| {
                     total.checked_add(capture.additional_gpu_bytes()?)
                 })
@@ -217,6 +221,22 @@ impl CanvasDirectXState {
                 mip_levels,
                 RENDER_TARGET_FORMAT,
             )?);
+        }
+        if has_preview {
+            if self.preview.as_ref().is_none_or(|target| {
+                target.dimensions != (width, height)
+                    || target.mip_sample.is_some() != (mip_levels > 1)
+            }) {
+                self.preview = Some(create_target(
+                    device,
+                    width,
+                    height,
+                    mip_levels,
+                    RENDER_TARGET_FORMAT,
+                )?);
+            }
+        } else {
+            self.preview = None;
         }
         let stages: Vec<_> = captures
             .iter()
@@ -274,6 +294,14 @@ impl CanvasDirectXState {
             .context("missing Canvas capture target")?
             .render
             .clone())
+    }
+
+    pub(super) fn preview_target(&self) -> Result<&ID3D11RenderTargetView> {
+        Ok(&self
+            .preview
+            .as_ref()
+            .context("missing Canvas preview target")?
+            .render)
     }
 
     fn pipeline(
@@ -334,6 +362,41 @@ impl CanvasDirectXState {
             target.sample.clone()
         };
 
+        let preview = if capture.preview.is_some() {
+            let preview = self
+                .preview
+                .as_ref()
+                .context("missing Canvas preview target")?;
+            if capture.sampling == CanvasCaptureSampling::Mipmapped
+                && let Some(sample) = &preview.mip_sample
+            {
+                // SAFETY: The preview was drawn by the same device and is unbound before mip generation.
+                unsafe {
+                    devices.device_context.OMSetRenderTargets(None, None);
+                    devices.device_context.GenerateMips(sample);
+                }
+                sample.clone()
+            } else {
+                preview.sample.clone()
+            }
+        } else {
+            original.clone()
+        };
+        let read_inputs =
+            |pass, outputs: &Vec<ID3D11ShaderResourceView>| -> [ID3D11ShaderResourceView; 2] {
+                let [first, second] = capture.inputs_for_pass(pass);
+                [
+                    first
+                        .and_then(|index| outputs.get(index))
+                        .unwrap_or(&original)
+                        .clone(),
+                    second
+                        .and_then(|index| outputs.get(index))
+                        .unwrap_or(&preview)
+                        .clone(),
+                ]
+            };
+
         let device = &devices.device;
         let shader_buffer = capture
             .shader_buffer
@@ -389,6 +452,7 @@ impl CanvasDirectXState {
                     .next()
                     .context("missing Direct3D Canvas scratch output")?
             };
+            let inputs = read_inputs(index, &outputs);
             self.draw(
                 devices,
                 CanvasDraw {
@@ -398,11 +462,7 @@ impl CanvasDirectXState {
                     pipeline,
                     uniforms: &stage.uniforms,
                     textures: [&source, &original, history_input],
-                    inputs: capture.inputs_for_pass(index).map(|stage| {
-                        stage
-                            .and_then(|index| outputs.get(index))
-                            .unwrap_or(&original)
-                    }),
+                    inputs: [&inputs[0], &inputs[1]],
                     sampler,
                     shader_buffer: shader_buffer.as_ref(),
                     mesh: capture.mesh_for_stage(index),
@@ -430,6 +490,7 @@ impl CanvasDirectXState {
             }
             outputs.push(source.clone());
         }
+        let inputs = read_inputs(capture.stages.len(), &outputs);
         self.draw(
             devices,
             CanvasDraw {
@@ -439,11 +500,7 @@ impl CanvasDirectXState {
                 pipeline: &composite,
                 uniforms: &pass.uniforms,
                 textures: [&source, &original, history_input],
-                inputs: capture.inputs_for_pass(capture.stages.len()).map(|stage| {
-                    stage
-                        .and_then(|index| outputs.get(index))
-                        .unwrap_or(&original)
-                }),
+                inputs: [&inputs[0], &inputs[1]],
                 sampler,
                 shader_buffer: shader_buffer.as_ref(),
                 mesh: None,

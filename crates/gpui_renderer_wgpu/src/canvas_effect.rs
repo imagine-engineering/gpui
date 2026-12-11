@@ -68,6 +68,7 @@ pub(super) struct CanvasEffects {
     layout_with_buffer: Option<wgpu::BindGroupLayout>,
     pipelines: FxHashMap<PipelineKey, Option<wgpu::RenderPipeline>>,
     target: Option<CaptureTexture>,
+    preview: Option<CaptureTexture>,
     stages: Vec<CaptureTexture>,
     histories: FxHashMap<CanvasCaptureId, CanvasHistoryPair<CaptureTexture>>,
     mip_pipelines: FxHashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
@@ -228,6 +229,7 @@ impl CanvasEffects {
             layout_with_buffer: None,
             pipelines: FxHashMap::default(),
             target: None,
+            preview: None,
             stages: Vec::new(),
             histories: FxHashMap::default(),
             mip_pipelines: FxHashMap::default(),
@@ -241,6 +243,7 @@ impl CanvasEffects {
 
     fn release_scratch(&mut self) {
         self.target = None;
+        self.preview = None;
         self.stages.clear();
     }
 
@@ -387,14 +390,15 @@ impl CanvasEffects {
     }
 
     fn capture_texture(
-        &mut self,
+        target: &mut Option<CaptureTexture>,
         device: &wgpu::Device,
+        label: &str,
         width: u32,
         height: u32,
         format: wgpu::TextureFormat,
         mip_levels: u32,
     ) -> CaptureTexture {
-        if let Some(capture) = &self.target
+        if let Some(capture) = target.as_ref()
             && capture.texture.width() == width
             && capture.texture.height() == height
             && capture.texture.format() == format
@@ -402,15 +406,8 @@ impl CanvasEffects {
         {
             return capture.clone();
         }
-        let capture = CaptureTexture::new(
-            device,
-            "Canvas subtree target",
-            width,
-            height,
-            format,
-            mip_levels,
-        );
-        self.target = Some(capture.clone());
+        let capture = CaptureTexture::new(device, label, width, height, format, mip_levels);
+        *target = Some(capture.clone());
         capture
     }
 
@@ -774,7 +771,9 @@ impl WgpuRendererCore {
             .iter()
             .flat_map(CanvasCaptureRange::scratch_stages_with_sampling)
             .collect();
+        let has_preview = ranges.iter().any(|capture| capture.preview.is_some());
         let total_bytes = target_bytes.and_then(|target_bytes| {
+            let target_bytes = target_bytes.checked_mul(if has_preview { 2 } else { 1 })?;
             ranges.iter().try_fold(target_bytes, |total, capture| {
                 total.checked_add(capture.additional_gpu_bytes()?)
             })
@@ -859,7 +858,29 @@ impl WgpuRendererCore {
                     .or_insert_with(|| effects.mip_pipeline(&device, format));
             }
         }
-        let captures = effects.capture_texture(&device, width, height, format, mip_levels);
+        let captures = CanvasEffects::capture_texture(
+            &mut effects.target,
+            &device,
+            "Canvas subtree target",
+            width,
+            height,
+            format,
+            mip_levels,
+        );
+        let preview_target = if has_preview {
+            Some(CanvasEffects::capture_texture(
+                &mut effects.preview,
+                &device,
+                "Canvas preview target",
+                width,
+                height,
+                format,
+                mip_levels,
+            ))
+        } else {
+            effects.preview = None;
+            None
+        };
         let base_view = &captures.levels[0];
         let mip_pipeline = (mip_levels > 1).then(|| effects.mip_pipeline(&device, format));
         let layout = effects.layout.clone();
@@ -919,6 +940,19 @@ impl WgpuRendererCore {
                 None,
             )?;
 
+            let preview = if let (Some(scene), Some(target)) = (&capture.preview, &preview_target) {
+                self.record_frame(
+                    scene.scene(),
+                    &target.levels[0],
+                    size,
+                    wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    None,
+                )?;
+                Some(target)
+            } else {
+                None
+            };
+
             let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Canvas effect encoder"),
@@ -931,6 +965,16 @@ impl WgpuRendererCore {
             } else {
                 base_view
             };
+            let preview_view = preview.map(|preview| {
+                if capture.sampling == CanvasCaptureSampling::Mipmapped
+                    && let Some(pipeline) = &mip_pipeline
+                {
+                    encode_mipmaps(&device, &mut encoder, pipeline, &sampler, preview);
+                    &preview.sample_view
+                } else {
+                    &preview.levels[0]
+                }
+            });
             let history = self
                 .canvas_effects
                 .as_ref()
@@ -992,6 +1036,7 @@ impl WgpuRendererCore {
                 draw.inputs = capture
                     .inputs_for_pass(index)
                     .map(|stage| stage.and_then(|index| outputs.get(index).copied()));
+                draw.inputs[1] = draw.inputs[1].or(preview_view);
                 draw.draw(
                     &mut encoder,
                     &target.levels[0],
@@ -1021,6 +1066,7 @@ impl WgpuRendererCore {
             draw.inputs = capture
                 .inputs_for_pass(capture.stages.len())
                 .map(|stage| stage.and_then(|index| outputs.get(index).copied()));
+            draw.inputs[1] = draw.inputs[1].or(preview_view);
             draw.draw(
                 &mut encoder,
                 frame_view,
@@ -1490,6 +1536,98 @@ mod tests {
             assert_eq!(image.get_pixel(1, 1).0, [255, 255, 255, 255]);
             assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_wgpu_samples_an_independent_preview_without_replaying_it() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasPreviewScene, Quad,
+        };
+        let source = r#"
+            @group(0) @binding(1) var primary: texture_2d<f32>;
+            @group(0) @binding(2) var linear: sampler;
+            @group(0) @binding(7) var preview: texture_2d<f32>;
+            @vertex fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+                let points = array(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+                return vec4f(points[i], 0.0, 1.0);
+            }
+            @fragment fn combine(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+                let uv = pos.xy / 8.0;
+                return vec4f(textureSampleLevel(primary, linear, uv, 0.0).r,
+                             textureSampleLevel(preview, linear, uv, 1.0).g, 0.0, 1.0);
+            }
+            "#;
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = size(DevicePixels(8), DevicePixels(8));
+        let bounds = Bounds::new(
+            gpui::Point::default(),
+            size(ScaledPixels(4.), ScaledPixels(4.)),
+        );
+        let panel = |rgb| Quad {
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::rgb(rgb).into(),
+            ..Default::default()
+        };
+        let mut secondary = Scene::default();
+        let preview = panel(0x00ff00);
+        secondary.insert_primitive(preview);
+        secondary.insert_primitive(Quad {
+            bounds: Bounds::new(
+                gpui::point(ScaledPixels(4.), ScaledPixels(0.)),
+                size(ScaledPixels(4.), ScaledPixels(8.)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    gpui::Point::default(),
+                    size(ScaledPixels(8.), ScaledPixels(8.)),
+                ),
+            },
+            ..preview
+        });
+        let mut scene = Scene::default();
+        let start = scene.begin_canvas_capture();
+        scene.insert_primitive(panel(0xff0000));
+        let id = CanvasCaptureId(94);
+        scene
+            .end_canvas_capture_with_resource_plan(
+                start,
+                id,
+                bounds,
+                ContentMask { bounds },
+                1.,
+                CanvasEffectChain {
+                    sampling: CanvasCaptureSampling::Mipmapped,
+                    stages: vec![],
+                    composite: CanvasEffectPass {
+                        id: CanvasEffectId(id.0),
+                        capture_id: id,
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        shader_label: "Canvas preview sample".into(),
+                        metal_source: None,
+                        wgsl_source: Some(source.into()),
+                        hlsl_source: None,
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "combine".into(),
+                        uniforms: Vec::new(),
+                        transparent_overlay: false,
+                    },
+                },
+                CanvasEffectResources {
+                    preview: Some(
+                        CanvasPreviewScene::from_scene(secondary).map_err(anyhow::Error::msg)?,
+                    ),
+                    ..Default::default()
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, viewport)?;
+        assert_eq!(image.get_pixel(1, 1).0, [255, 255, 0, 255]);
+        assert_eq!(image.get_pixel(6, 1).0, [0, 0, 0, 255]);
         Ok(())
     }
 
