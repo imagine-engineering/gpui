@@ -4,8 +4,9 @@ use block2::RcBlock;
 use gpui::{
     AtlasTextureId, Bounds, CanvasCapabilities, CanvasCaptureId, CanvasCaptureRange,
     CanvasCaptureSampling, CanvasEffectPass, CanvasEffectStage, CanvasFrameDiagnostics,
-    CanvasHistoryPair, CanvasMeshDraw, CanvasStageFormat, ContentMask, DevicePixels, PaintSurface,
-    PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
+    CanvasHistoryPair, CanvasMeshDraw, CanvasStageFormat, CanvasStageReadback, ContentMask,
+    DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch, ScaledPixels, Scene, Size, quad_depth,
+    quad_depth_scale, size,
 };
 #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
 use image::RgbaImage;
@@ -18,10 +19,11 @@ use objc2_core_video::{
     CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
 use objc2_foundation::{NSRange, NSString};
-#[cfg(any(test, feature = "bench-support"))]
 use objc2_metal::MTLCommandBufferStatus;
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLCopyAllDevices;
+#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+use objc2_metal::MTLRegion;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBuffer, MTLClearColor,
     MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction,
@@ -32,8 +34,7 @@ use objc2_metal::{
     MTLSamplerMinMagFilter, MTLSamplerMipFilter, MTLSamplerState, MTLScissorRect, MTLStorageMode,
     MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport, MTLWinding,
 };
-#[cfg(any(test, feature = "bench-support", feature = "test-support"))]
-use objc2_metal::{MTLOrigin, MTLRegion, MTLSize};
+use objc2_metal::{MTLOrigin, MTLSize};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
@@ -476,6 +477,60 @@ fn clear_canvas_history(
         .renderCommandEncoderWithDescriptor(&descriptor)
         .context("clearing the previous Canvas history")?
         .endEncoding();
+    Ok(())
+}
+
+fn encode_canvas_readback(
+    device: &ProtocolObject<dyn MTLDevice>,
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    source: &ProtocolObject<dyn MTLTexture>,
+    size: Size<u32>,
+    request: &CanvasStageReadback,
+) -> Result<()> {
+    let Some(submission) = request.begin() else {
+        return Ok(());
+    };
+    let pitch =
+        CanvasStageReadback::row_pitch(size).context("invalid Metal Canvas readback size")?;
+    let len = pitch * size.height as usize;
+    let buffer = device
+        .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+        .context("allocating Metal Canvas readback")?;
+    let blit = commands
+        .blitCommandEncoder()
+        .context("encoding Metal Canvas readback")?;
+    // The validated scratch target contains mip zero at the requested extent.
+    unsafe {
+        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage(
+            source, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 },
+            MTLSize { width: size.width as usize, height: size.height as usize, depth: 1 },
+            &buffer, 0, pitch, len,
+        );
+    }
+    blit.endEncoding();
+
+    let submission = Cell::new(Some(submission));
+    let completion = RcBlock::new(
+        move |commands: ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            let Some(submission) = submission.take() else {
+                return;
+            };
+            // Metal owns the command buffer for the duration of this callback and
+            // makes the completed copy visible in the retained shared buffer.
+            let result =
+                if unsafe { commands.as_ref() }.status() == MTLCommandBufferStatus::Completed {
+                    let mapped = unsafe {
+                        std::slice::from_raw_parts(buffer.contents().as_ptr().cast::<u8>(), len)
+                    };
+                    CanvasStageReadback::unpack(size, pitch, mapped)
+                } else {
+                    Err("Metal Canvas readback command failed".into())
+                };
+            submission.complete(result);
+        },
+    );
+    // Metal retains this block and its staging buffer through the GPU fence.
+    unsafe { commands.addCompletedHandler(RcBlock::as_ptr(&completion)) };
     Ok(())
 }
 
@@ -1011,6 +1066,11 @@ impl MetalRenderer {
         };
         self.canvas_state.release_targets();
         if let Some(error) = canvas_error {
+            for capture in scene.canvas_captures() {
+                if let Some(request) = &capture.readback {
+                    request.fail_pending("Metal Canvas effect fell back to ordinary paint");
+                }
+            }
             self.canvas_state
                 .diagnostics
                 .errors
@@ -1327,6 +1387,17 @@ impl MetalRenderer {
                                 blit.generateMipmapsForTexture(target);
                                 blit.endEncoding();
                             }
+                            if let Some(request) =
+                                capture.readback.as_ref().filter(|r| r.stage() == index)
+                            {
+                                encode_canvas_readback(
+                                    &device,
+                                    &command_buffer,
+                                    target,
+                                    stage.size,
+                                    request,
+                                )?;
+                            }
                             source = target;
                             outputs.push(source);
                         }
@@ -1351,13 +1422,19 @@ impl MetalRenderer {
                             entry.clear_previous = false;
                             entry.targets.mark_rendered();
                         }
+                    } else if let Some(request) = &capture.readback {
+                        request.fail_pending("Canvas readback capture is clipped out");
                     }
                 }
-                Err(error) => self
-                    .canvas_state
-                    .diagnostics
-                    .errors
-                    .push(format!("{error:#}")),
+                Err(error) => {
+                    if let Some(request) = &capture.readback {
+                        request.fail_pending(format!("{error:#}"));
+                    }
+                    self.canvas_state
+                        .diagnostics
+                        .errors
+                        .push(format!("{error:#}"));
+                }
             }
             stages_used = stage_end;
 
@@ -3504,6 +3581,89 @@ mod tests {
         let diagnostics = renderer.canvas_diagnostics();
         assert_eq!(diagnostics.capture_alloc_bytes, 84);
         assert_eq!(diagnostics.readback_count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_metal_reads_intermediate_rgba_once_in_top_origin_order() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasStageFormat,
+        };
+        let shader = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 vs_main(uint index [[vertex_id]]) {
+                const float2 positions[] = {float2(-1,-1), float2(3,-1), float2(-1,3)};
+                return float4(positions[index], 0, 1);
+            }
+            fragment float4 fixture(float4 pos [[position]]) {
+                return pos.y < 1.0 ? float4(1, 0, 0, 1) : float4(0, 0.5, 1, 0.5);
+            }
+        "#;
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let viewport = size(DevicePixels(4), DevicePixels(4));
+        let bounds = Bounds::new(Point::default(), size(ScaledPixels(4.), ScaledPixels(4.)));
+        let id = CanvasCaptureId(92);
+        let mut scene = Scene::default();
+        let readback = gpui::CanvasStageReadback::new(0);
+        scene
+            .end_canvas_capture_with_resource_plan(
+                0,
+                id,
+                bounds,
+                ContentMask { bounds },
+                1.,
+                CanvasEffectChain {
+                    sampling: CanvasCaptureSampling::Base,
+                    stages: vec![CanvasEffectStage {
+                        size: gpui::size(3, 2),
+                        format: CanvasStageFormat::Rgba8Unorm,
+                        shader_label: "Canvas readback stage".into(),
+                        metal_source: Some(shader.into()),
+                        wgsl_source: None,
+                        hlsl_source: None,
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "fixture".into(),
+                        uniforms: Vec::new(),
+                    }],
+                    composite: CanvasEffectPass {
+                        id: CanvasEffectId(id.0),
+                        capture_id: id,
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        shader_label: "Canvas readback composite".into(),
+                        metal_source: Some(shader.into()),
+                        wgsl_source: None,
+                        hlsl_source: None,
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "fixture".into(),
+                        uniforms: Vec::new(),
+                        transparent_overlay: false,
+                    },
+                },
+                CanvasEffectResources {
+                    readback: Some(readback.clone()),
+                    ..Default::default()
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+        scene.finish();
+        renderer.render_scene_to_image(&scene, viewport)?;
+        renderer.render_scene_to_image(&scene, viewport)?;
+        assert!(readback.begin().is_none());
+        let image = gpui::block_on(readback.wait()).map_err(anyhow::Error::msg)?;
+        assert_eq!(image.size, gpui::size(3, 2));
+        assert_eq!(
+            image.rgba,
+            [[255, 0, 0, 255]; 3]
+                .into_iter()
+                .chain([[0, 128, 255, 128]; 3])
+                .flatten()
+                .collect::<Vec<_>>()
+        );
+        assert!(gpui::block_on(readback.wait()).is_err());
         Ok(())
     }
 

@@ -2,8 +2,8 @@ use super::WgpuRendererCore;
 use anyhow::Result;
 use gpui::{
     CanvasCapabilities, CanvasCaptureId, CanvasCaptureRange, CanvasCaptureSampling,
-    CanvasEffectStage, CanvasHistoryPair, CanvasMeshDraw, CanvasStageFormat, DevicePixels, Scene,
-    SharedString, Size,
+    CanvasEffectStage, CanvasHistoryPair, CanvasMeshDraw, CanvasReadbackSubmission,
+    CanvasStageFormat, CanvasStageReadback, DevicePixels, Scene, SharedString, Size,
 };
 use gpui_util::collections::FxHashMap;
 use std::sync::Arc;
@@ -100,7 +100,9 @@ impl CaptureTexture {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
             texture_binding_view_dimension: None,
         });
@@ -513,6 +515,121 @@ fn encode_mipmaps(
     }
 }
 
+struct CanvasWgpuReadback {
+    request: CanvasReadbackSubmission,
+    buffer: wgpu::Buffer,
+    size: gpui::Size<u32>,
+    pitch: usize,
+}
+
+struct CanvasWgpuPoll {
+    readback: CanvasWgpuReadback,
+    device: std::sync::Arc<wgpu::Device>,
+    submission: wgpu::SubmissionIndex,
+}
+
+impl CanvasWgpuReadback {
+    fn encode(
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &CaptureTexture,
+        size: gpui::Size<u32>,
+        request: &CanvasStageReadback,
+    ) -> Option<Self> {
+        let request = request.begin()?;
+        let pitch = CanvasStageReadback::row_pitch(size)?;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Canvas stage readback"),
+            size: (pitch * size.height as usize) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &source.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(pitch as u32),
+                    rows_per_image: Some(size.height),
+                },
+            },
+            wgpu::Extent3d {
+                width: size.width,
+                height: size.height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Some(Self {
+            request,
+            buffer,
+            size,
+            pitch,
+        })
+    }
+
+    fn submit(self, device: std::sync::Arc<wgpu::Device>, submission: wgpu::SubmissionIndex) {
+        use std::sync::{OnceLock, mpsc};
+        static POLLER: OnceLock<Option<mpsc::SyncSender<CanvasWgpuPoll>>> = OnceLock::new();
+        let sender = POLLER.get_or_init(|| {
+            let (sender, receiver) = mpsc::sync_channel::<CanvasWgpuPoll>(16);
+            std::thread::Builder::new()
+                .name("gpui-canvas-readback".into())
+                .spawn(move || {
+                    for poll in receiver {
+                        poll.finish();
+                    }
+                })
+                .ok()?;
+            Some(sender)
+        });
+        if let Some(sender) = sender {
+            let _ = sender.try_send(CanvasWgpuPoll {
+                readback: self,
+                device,
+                submission,
+            });
+        }
+    }
+}
+
+impl CanvasWgpuPoll {
+    fn finish(self) {
+        use std::{sync::mpsc, time::Duration};
+        let CanvasWgpuReadback {
+            request,
+            buffer,
+            size,
+            pitch,
+        } = self.readback;
+        let (sender, receiver) = mpsc::channel();
+        buffer
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| {
+                let _ = sender.send(result);
+            });
+        let completed = self.device.poll(wgpu::PollType::Wait {
+            submission_index: Some(self.submission),
+            timeout: Some(Duration::from_secs(5)),
+        });
+        let result = match (completed, receiver.recv_timeout(Duration::from_millis(100))) {
+            (Ok(_), Ok(Ok(()))) => match buffer.slice(..).get_mapped_range() {
+                Ok(mapped) => CanvasStageReadback::unpack(size, pitch, &mapped),
+                Err(error) => Err(error.to_string()),
+            },
+            (Err(error), _) => Err(error.to_string()),
+            (_, Ok(Err(error))) => Err(error.to_string()),
+            _ => Err("WGPU Canvas readback mapping timed out".into()),
+        };
+        request.complete(result);
+    }
+}
+
 struct CanvasEncoder<'a> {
     device: &'a wgpu::Device,
     layout: &'a wgpu::BindGroupLayout,
@@ -759,6 +876,9 @@ impl WgpuRendererCore {
             let mut targets = stage_targets[stage_offset..stage_offset + scratch_count].iter();
             stage_offset += scratch_count;
             let Some((composite, intermediate)) = pipelines else {
+                if let Some(request) = &capture.readback {
+                    request.fail_pending("WGPU Canvas stage pipeline failed");
+                }
                 continue;
             };
             let clip = capture.bounds.intersect(&capture.content_mask.bounds);
@@ -771,6 +891,9 @@ impl WgpuRendererCore {
                 .ceil()
                 .clamp(0., height as f32) as u32;
             if right <= x || bottom <= y {
+                if let Some(request) = &capture.readback {
+                    request.fail_pending("Canvas readback capture is clipped out");
+                }
                 continue;
             }
 
@@ -834,6 +957,7 @@ impl WgpuRendererCore {
                 inputs: [None; 2],
                 shader_buffer: shader_buffer.as_ref(),
             };
+            let mut readback = None;
             let mut source = sampled;
             let mut outputs = Vec::with_capacity(capture.stages.len());
             for (index, (stage, pipeline)) in capture.stages.iter().zip(&intermediate).enumerate() {
@@ -882,6 +1006,15 @@ impl WgpuRendererCore {
                     let mip_pipeline = &stage_mip_pipelines[&target.texture.format()];
                     encode_mipmaps(&device, &mut encoder, mip_pipeline, &sampler, target);
                 }
+                if let Some(request) = capture.readback.as_ref().filter(|r| r.stage() == index) {
+                    readback = CanvasWgpuReadback::encode(
+                        &device,
+                        &mut encoder,
+                        target,
+                        stage.size,
+                        request,
+                    );
+                }
                 source = &target.sample_view;
                 outputs.push(source);
             }
@@ -905,7 +1038,10 @@ impl WgpuRendererCore {
                     capture.effect_pass.shader_label
                 );
             }
-            queue.submit([commands]);
+            let submission = queue.submit([commands]);
+            if let (Some(readback), Some(submission)) = (readback, submission) {
+                readback.submit(device.clone(), submission);
+            }
             if let Some(pair) = self
                 .canvas_effects
                 .as_mut()
@@ -1134,6 +1270,89 @@ mod tests {
                 pixel
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn canvas_wgpu_reads_intermediate_rgba_once_in_top_origin_order() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasStageFormat,
+        };
+        let shader = r#"
+            @vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+                let positions = array(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3));
+                return vec4f(positions[index], 0, 1);
+            }
+            @fragment fn fixture(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+                return select(vec4f(0, 0.5, 1, 0.5), vec4f(1, 0, 0, 1), pos.y < 1.0);
+            }
+        "#;
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = size(DevicePixels(4), DevicePixels(4));
+        let bounds = Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            size(ScaledPixels(4.), ScaledPixels(4.)),
+        );
+        let id = CanvasCaptureId(92);
+        let mut scene = Scene::default();
+        let readback = gpui::CanvasStageReadback::new(0);
+        scene
+            .end_canvas_capture_with_resource_plan(
+                0,
+                id,
+                bounds,
+                ContentMask { bounds },
+                1.,
+                CanvasEffectChain {
+                    sampling: CanvasCaptureSampling::Base,
+                    stages: vec![CanvasEffectStage {
+                        size: gpui::size(3, 2),
+                        format: CanvasStageFormat::Rgba8Unorm,
+                        shader_label: "Canvas readback stage".into(),
+                        metal_source: None,
+                        wgsl_source: Some(shader.into()),
+                        hlsl_source: None,
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "fixture".into(),
+                        uniforms: Vec::new(),
+                    }],
+                    composite: CanvasEffectPass {
+                        id: CanvasEffectId(id.0),
+                        capture_id: id,
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        shader_label: "Canvas readback composite".into(),
+                        metal_source: None,
+                        wgsl_source: Some(shader.into()),
+                        hlsl_source: None,
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "fixture".into(),
+                        uniforms: Vec::new(),
+                        transparent_overlay: false,
+                    },
+                },
+                CanvasEffectResources {
+                    readback: Some(readback.clone()),
+                    ..Default::default()
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+        scene.finish();
+        renderer.render_scene_to_image(&scene, viewport)?;
+        renderer.render_scene_to_image(&scene, viewport)?;
+        assert!(readback.begin().is_none());
+        let image = gpui::block_on(readback.wait()).map_err(anyhow::Error::msg)?;
+        assert_eq!(image.size, gpui::size(3, 2));
+        assert_eq!(
+            image.rgba,
+            [[255, 0, 0, 255]; 3]
+                .into_iter()
+                .chain([[0, 128, 255, 128]; 3])
+                .flatten()
+                .collect::<Vec<_>>()
+        );
+        assert!(gpui::block_on(readback.wait()).is_err());
         Ok(())
     }
 

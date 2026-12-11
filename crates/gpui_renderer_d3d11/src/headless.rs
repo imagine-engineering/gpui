@@ -679,6 +679,86 @@ mod tests {
     }
 
     #[test]
+    fn canvas_d3d11_reads_intermediate_rgba_once_in_top_origin_order() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasEffectResources, CanvasEffectStage, CanvasStageFormat,
+        };
+        let shader = r#"
+            float4 vs_main(uint index : SV_VertexID) : SV_Position {
+                const float2 positions[] = {float2(-1,-1), float2(3,-1), float2(-1,3)};
+                return float4(positions[index], 0, 1);
+            }
+            float4 fixture(float4 pos : SV_Position) : SV_Target0 {
+                return pos.y < 1.0 ? float4(1, 0, 0, 1) : float4(0, 0.5, 1, 0.5);
+            }
+        "#;
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let viewport = device_size(4, 4);
+        let bounds = solid_quad(0., 0., 4., 4., gpui::rgb(0).into()).bounds;
+        let id = CanvasCaptureId(92);
+        let mut scene = Scene::default();
+        let readback = gpui::CanvasStageReadback::new(0);
+        scene
+            .end_canvas_capture_with_resource_plan(
+                0,
+                id,
+                bounds,
+                ContentMask { bounds },
+                1.,
+                CanvasEffectChain {
+                    sampling: CanvasCaptureSampling::Base,
+                    stages: vec![CanvasEffectStage {
+                        size: gpui::size(3, 2),
+                        format: CanvasStageFormat::Rgba8Unorm,
+                        shader_label: "Canvas readback stage".into(),
+                        metal_source: None,
+                        wgsl_source: None,
+                        hlsl_source: Some(shader.into()),
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "fixture".into(),
+                        uniforms: Vec::new(),
+                    }],
+                    composite: CanvasEffectPass {
+                        id: CanvasEffectId(id.0),
+                        capture_id: id,
+                        bounds,
+                        content_mask: ContentMask { bounds },
+                        shader_label: "Canvas readback composite".into(),
+                        metal_source: None,
+                        wgsl_source: None,
+                        hlsl_source: Some(shader.into()),
+                        vertex_entry: "vs_main".into(),
+                        fragment_entry: "fixture".into(),
+                        uniforms: Vec::new(),
+                        transparent_overlay: false,
+                    },
+                },
+                CanvasEffectResources {
+                    readback: Some(readback.clone()),
+                    ..Default::default()
+                },
+            )
+            .map_err(anyhow::Error::msg)?;
+        scene.finish();
+        renderer.render_scene_to_image(&scene, viewport)?;
+        renderer.render_scene_to_image(&scene, viewport)?;
+        assert!(readback.begin().is_none());
+        let image = gpui::block_on(readback.wait()).map_err(anyhow::Error::msg)?;
+        assert_eq!(image.size, gpui::size(3, 2));
+        assert_eq!(
+            image.rgba,
+            [[255, 0, 0, 255]; 3]
+                .into_iter()
+                .chain([[0, 128, 255, 128]; 3])
+                .flatten()
+                .collect::<Vec<_>>()
+        );
+        assert!(gpui::block_on(readback.wait()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn canvas_d3d11_routes_earlier_outputs_to_later_passes() -> Result<()> {
         use gpui::{
             CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,

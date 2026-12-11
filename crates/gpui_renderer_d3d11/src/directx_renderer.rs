@@ -497,6 +497,9 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        if let Some(devices) = &self.devices {
+            self.canvas.poll_readbacks(devices);
+        }
         let target = self
             .resources
             .as_ref()
@@ -521,6 +524,11 @@ impl D3D11Renderer {
                 return Ok(());
             }
             self.canvas.release_target();
+        }
+        for capture in captures {
+            if let Some(request) = &capture.readback {
+                request.fail_pending("Direct3D Canvas effect fell back to ordinary paint");
+            }
         }
         self.render_primitives(scene, &target, Some(clear_color))
     }
@@ -561,6 +569,9 @@ impl D3D11Renderer {
             let child = scene.build_subscene(range.clone());
             let pass = &capture.effect_pass;
             if pass.hlsl_source.is_none() {
+                if let Some(request) = &capture.readback {
+                    request.fail_pending("Direct3D Canvas effect has no HLSL pipeline");
+                }
                 self.render_primitives(&child, target, None)?;
             } else {
                 if pass.transparent_overlay {
@@ -578,9 +589,13 @@ impl D3D11Renderer {
                     .with_context(|| format!("compositing Canvas shader {}", pass.shader_label))
                     .log_err()
                     .is_none()
-                    && !pass.transparent_overlay
                 {
-                    self.render_primitives(&child, target, None)?;
+                    if let Some(request) = &capture.readback {
+                        request.fail_pending("Direct3D Canvas stage pipeline failed");
+                    }
+                    if !pass.transparent_overlay {
+                        self.render_primitives(&child, target, None)?;
+                    }
                 }
             }
             cursor = range.end;

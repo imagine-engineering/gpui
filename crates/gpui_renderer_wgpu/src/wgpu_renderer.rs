@@ -1384,8 +1384,19 @@ impl WgpuRendererCore {
         if !scene.canvas_captures().is_empty() {
             match self.record_canvas_frame(scene, target_view, size, clear_color) {
                 Ok(true) => return Ok(()),
-                Ok(false) => (),
+                Ok(false) => {
+                    for capture in scene.canvas_captures() {
+                        if let Some(request) = &capture.readback {
+                            request.fail_pending("WGPU Canvas effect fell back to ordinary paint");
+                        }
+                    }
+                }
                 Err(error) => {
+                    for capture in scene.canvas_captures() {
+                        if let Some(request) = &capture.readback {
+                            request.fail_pending(format!("{error:#}"));
+                        }
+                    }
                     if let Some(effects) = &mut self.canvas_effects {
                         effects.release_target();
                     }

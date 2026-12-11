@@ -328,6 +328,8 @@ pub struct CanvasEffectResources {
     /// second uses Metal texture 4, WGSL group 0 binding 7, or HLSL `t5`.
     /// This mapping replaces `auxiliary_stage` when provided.
     pub pass_inputs: Vec<[Option<usize>; 2]>,
+    /// Optional asynchronous read of one bounded RGBA8 scratch stage.
+    pub readback: Option<crate::CanvasStageReadback>,
 }
 
 /// Recorded subtree operation range captured offscreen and composited through an effect pass.
@@ -361,6 +363,8 @@ pub struct CanvasCaptureRange {
     pub auxiliary_stage: Option<usize>,
     /// Earlier stage reads for each pass, including the final composite.
     pub pass_inputs: Vec<[Option<usize>; 2]>,
+    /// Optional asynchronous read of one bounded RGBA8 scratch stage.
+    pub readback: Option<crate::CanvasStageReadback>,
 }
 
 impl CanvasCaptureRange {
@@ -426,6 +430,12 @@ impl CanvasCaptureRange {
                 .as_ref()
                 .map_or(0, |data| data.bytes().len()),
         )?;
+        let bytes = match &self.readback {
+            Some(readback) => bytes.checked_add(crate::CanvasStageReadback::bytes(
+                self.stages.get(readback.stage())?.size,
+            )?)?,
+            None => bytes,
+        };
         if let Some(mesh) = self.mesh.filter(|mesh| mesh.depth) {
             let extent = self.stages.get(mesh.stage)?.size;
             bytes.checked_add(
@@ -729,6 +739,7 @@ impl Scene {
             mipmapped_stage: resources.mipmapped_stage,
             auxiliary_stage: resources.auxiliary_stage,
             pass_inputs: resources.pass_inputs,
+            readback: resources.readback,
         })
     }
 
@@ -792,6 +803,17 @@ impl Scene {
                     .any(|(pass, inputs)| inputs.iter().flatten().any(|&source| source >= pass)))
         {
             return Err("Canvas pass inputs must reference completed stages");
+        }
+        if let Some(readback) = &capture.readback {
+            let stage = readback.stage();
+            if capture.is_history_stage(stage)
+                || !capture.stages.get(stage).is_some_and(|stage| {
+                    stage.format == CanvasStageFormat::Rgba8Unorm
+                        && crate::CanvasStageReadback::bytes(stage.size).is_some()
+                })
+            {
+                return Err("Canvas readback requires a bounded RGBA8 scratch stage");
+            }
         }
         if capture
             .shader_buffer

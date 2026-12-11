@@ -5563,7 +5563,8 @@ impl Window {
         chain.composite.bounds = scaled_bounds;
         chain.composite.content_mask = content_mask.clone();
 
-        if (!chain.stages.is_empty()
+        let readback = resources.readback.clone();
+        let register = if (!chain.stages.is_empty()
             || resources.shader_buffer.is_some()
             || resources.mesh.is_some())
             && !matches!(
@@ -5571,13 +5572,10 @@ impl Window {
                 crate::CanvasBackendKind::Metal
                     | crate::CanvasBackendKind::Wgpu
                     | crate::CanvasBackendKind::DirectX,
-            )
-        {
-            return Err("Canvas effect resources are unavailable on this renderer");
-        }
-        self.next_frame
-            .scene
-            .end_canvas_capture_with_resource_plan(
+            ) {
+            Err("Canvas effect resources are unavailable on this renderer")
+        } else {
+            self.next_frame.scene.end_canvas_capture_with_resource_plan(
                 start_op,
                 id,
                 scaled_bounds,
@@ -5585,7 +5583,14 @@ impl Window {
                 scale_factor,
                 chain,
                 resources,
-            )?;
+            )
+        };
+        if let Err(error) = register {
+            if let Some(readback) = readback {
+                readback.fail_pending(error);
+            }
+            return Err(error);
+        }
         Ok(result)
     }
 

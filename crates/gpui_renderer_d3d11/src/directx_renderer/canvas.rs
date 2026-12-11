@@ -5,8 +5,8 @@ use super::{
 use anyhow::{Context as _, Result, ensure};
 use gpui::{
     CanvasCapabilities, CanvasCaptureId, CanvasCaptureRange, CanvasCaptureSampling,
-    CanvasEffectPass, CanvasEffectStage, CanvasHistoryPair, CanvasMeshDraw, CanvasStageFormat,
-    SharedString,
+    CanvasEffectPass, CanvasEffectStage, CanvasHistoryPair, CanvasMeshDraw,
+    CanvasReadbackSubmission, CanvasStageFormat, CanvasStageReadback, SharedString,
 };
 use std::{collections::HashMap, ffi::CString, slice};
 use windows::{
@@ -22,23 +22,28 @@ use windows::{
                 D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
                 D3D11_BUFFER_DESC, D3D11_BUFFER_SRV, D3D11_BUFFER_SRV_0, D3D11_BUFFER_SRV_1,
                 D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_COMPARISON_LESS_EQUAL,
-                D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE, D3D11_DEPTH_WRITE_MASK_ALL,
-                D3D11_FILL_SOLID, D3D11_FORMAT_SUPPORT_MIP_AUTOGEN, D3D11_RASTERIZER_DESC,
-                D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_RESOURCE_MISC_GENERATE_MIPS,
-                D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
-                D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-                D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, ID3D11BlendState,
+                D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
+                D3D11_DEPTH_WRITE_MASK_ALL, D3D11_FILL_SOLID, D3D11_FORMAT_SUPPORT_MIP_AUTOGEN,
+                D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+                D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_BUFFER_STRUCTURED,
+                D3D11_RESOURCE_MISC_GENERATE_MIPS, D3D11_SHADER_RESOURCE_VIEW_DESC,
+                D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV,
+                D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
+                D3D11_USAGE_IMMUTABLE, D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11BlendState,
                 ID3D11Buffer, ID3D11DepthStencilState, ID3D11Device, ID3D11PixelShader,
                 ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
                 ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
             },
-            Dxgi::Common::{
-                DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+            Dxgi::{
+                Common::{
+                    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+                },
+                DXGI_ERROR_WAS_STILL_DRAWING,
             },
         },
     },
-    core::{PCSTR, s},
+    core::{Interface as _, PCSTR, s},
 };
 
 #[derive(Clone)]
@@ -61,6 +66,88 @@ struct CanvasDirectXHistory {
     clear_previous: bool,
 }
 
+struct CanvasDirectXReadback {
+    submission: CanvasReadbackSubmission,
+    staging: ID3D11Texture2D,
+    size: gpui::Size<u32>,
+}
+
+impl CanvasDirectXReadback {
+    fn encode(
+        devices: &DirectXRendererDevices,
+        target: &CanvasTarget,
+        size: gpui::Size<u32>,
+        request: &CanvasStageReadback,
+    ) -> Result<Option<Self>> {
+        let Some(submission) = request.begin() else {
+            return Ok(None);
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: size.width,
+            Height: size.height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut staging = None;
+        unsafe {
+            devices
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut staging))?
+        };
+        let staging = staging.context("allocating Direct3D Canvas readback")?;
+        let source = unsafe { target.render.GetResource()? }.cast::<ID3D11Texture2D>()?;
+        let context = &devices.device_context;
+        // The render target is no longer needed for writing. Copy mip zero
+        // even when the source also has sampled lower mip levels.
+        unsafe {
+            context.OMSetRenderTargets(None, None);
+            context.CopySubresourceRegion(&staging, 0, 0, 0, 0, &source, 0, None);
+        }
+        Ok(Some(Self {
+            submission,
+            staging,
+            size,
+        }))
+    }
+
+    fn poll(self, devices: &DirectXRendererDevices) -> Option<Self> {
+        let context = &devices.device_context;
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        let map = unsafe {
+            context.Map(
+                &self.staging,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut mapped),
+            )
+        };
+        match map {
+            Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Some(self),
+            Err(error) => self.submission.complete(Err(error.to_string())),
+            Ok(()) => {
+                let pitch = mapped.RowPitch as usize;
+                let len = pitch * self.size.height as usize;
+                // A successful map owns all rows until this subresource is unmapped.
+                let bytes = unsafe { slice::from_raw_parts(mapped.pData.cast::<u8>(), len) };
+                let result = CanvasStageReadback::unpack(self.size, pitch, bytes);
+                unsafe { context.Unmap(&self.staging, 0) };
+                self.submission.complete(result);
+            }
+        }
+        None
+    }
+}
+
 #[derive(Default)]
 pub(super) struct CanvasDirectXState {
     target: Option<CanvasTarget>,
@@ -70,9 +157,18 @@ pub(super) struct CanvasDirectXState {
     composite: Option<(ID3D11BlendState, ID3D11RasterizerState)>,
     uniform_buffer: Option<(ID3D11Buffer, Vec<u8>)>,
     mesh_depth_state: Option<ID3D11DepthStencilState>,
+    readbacks: Vec<CanvasDirectXReadback>,
 }
 
 impl CanvasDirectXState {
+    pub(super) fn poll_readbacks(&mut self, devices: &DirectXRendererDevices) {
+        self.readbacks = self
+            .readbacks
+            .drain(..)
+            .filter_map(|readback| readback.poll(devices))
+            .collect();
+    }
+
     pub(super) fn release_target(&mut self) {
         self.target = None;
         self.stages.clear();
@@ -219,6 +315,9 @@ impl CanvasDirectXState {
             .context("missing Canvas capture target")?;
         let dimensions = target.dimensions;
         let Some(clip) = scissor(pass, dimensions) else {
+            if let Some(request) = &capture.readback {
+                request.fail_pending("Canvas readback capture is clipped out");
+            }
             return Ok(());
         };
         let original = if capture.sampling == CanvasCaptureSampling::Mipmapped
@@ -320,6 +419,15 @@ impl CanvasDirectXState {
             } else {
                 target.sample.clone()
             };
+            if let Some(request) = capture.readback.as_ref().filter(|r| r.stage() == index) {
+                if self.readbacks.len() >= 16 {
+                    request.fail_pending("Direct3D Canvas readback queue is full");
+                } else if let Some(readback) =
+                    CanvasDirectXReadback::encode(devices, target, stage.size, request)?
+                {
+                    self.readbacks.push(readback);
+                }
+            }
             outputs.push(source.clone());
         }
         self.draw(
