@@ -466,6 +466,7 @@ struct CanvasMetalEncoder<'a> {
     sampler: &'a ProtocolObject<dyn MTLSamplerState>,
     capture: &'a ProtocolObject<dyn MTLTexture>,
     history: Option<&'a ProtocolObject<dyn MTLTexture>>,
+    shader_buffer: Option<&'a ProtocolObject<dyn MTLBuffer>>,
 }
 
 impl CanvasMetalEncoder<'_> {
@@ -523,6 +524,10 @@ impl CanvasMetalEncoder<'_> {
             let uniforms_ptr = ptr::NonNull::new_unchecked(uniforms.as_ptr() as *mut _);
             encoder.setFragmentBytes_length_atIndex(uniforms_ptr, uniforms.len(), 0);
             encoder.setVertexBytes_length_atIndex(uniforms_ptr, uniforms.len(), 0);
+            if let Some(data) = self.shader_buffer {
+                encoder.setVertexBuffer_offset_atIndex(Some(data), 0, 1);
+                encoder.setFragmentBuffer_offset_atIndex(Some(data), 0, 1);
+            }
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
         }
         encoder.endEncoding();
@@ -1009,14 +1014,14 @@ impl MetalRenderer {
             .iter()
             .flat_map(CanvasCaptureRange::scratch_stages)
             .collect();
-        let stage_bytes = captures
+        let additional_bytes = captures
             .iter()
             .try_fold(0_usize, |total, capture| {
-                total.checked_add(capture.stage_texture_bytes()?)
+                total.checked_add(capture.additional_gpu_bytes()?)
             })
-            .context("calculating Canvas stage texel payload")?;
+            .context("calculating Canvas GPU payload")?;
         self.canvas_state
-            .ensure_targets(&device, &sampling, tex_w, tex_h, stage_bytes)?;
+            .ensure_targets(&device, &sampling, tex_w, tex_h, additional_bytes)?;
         self.canvas_state.ensure_stage_targets(&device, &stages)?;
         self.canvas_state.ensure_histories(&device, &captures)?;
         self.canvas_state.diagnostics.active_captures = captures.len();
@@ -1178,6 +1183,23 @@ impl MetalRenderer {
                         .ceil()
                         .clamp(0.0, tex_h as f32) as usize;
                     if ex > sx && ey > sy {
+                        let shader_buffer = capture
+                            .shader_buffer
+                            .as_ref()
+                            .map(|data| {
+                                let bytes = data.bytes();
+                                // SAFETY: The slice is nonempty after scene validation.
+                                // Metal copies these initialized bytes before returning.
+                                unsafe {
+                                    device.newBufferWithBytes_length_options(
+                                        ptr::NonNull::new_unchecked(bytes.as_ptr() as *mut _),
+                                        bytes.len(),
+                                        MTLResourceOptions::StorageModeShared,
+                                    )
+                                }
+                                .context("creating Canvas shader data")
+                            })
+                            .transpose()?;
                         let history = self.canvas_state.histories.get_mut(&capture.id);
                         if let Some(entry) = history.as_ref()
                             && entry.clear_previous
@@ -1190,6 +1212,7 @@ impl MetalRenderer {
                             sampler: &self.canvas_state.sampler,
                             capture: original,
                             history: history.as_ref().map(|entry| &*entry.targets.previous),
+                            shader_buffer: shader_buffer.as_deref(),
                         };
                         let mut source = original;
                         let mut scratch =
@@ -2719,6 +2742,84 @@ mod tests {
         command_buffer.waitUntilCompleted();
         assert_eq!(command_buffer.status(), MTLCommandBufferStatus::Completed);
         assert_eq!(read_texture_to_image(&target_texture).unwrap(), image);
+    }
+
+    #[test]
+    fn canvas_metal_samples_shader_data_larger_than_uniform_capacity() -> Result<()> {
+        use gpui::{CanvasEffectChain, CanvasShaderBuffer};
+
+        let shader = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            vertex float4 vs_main(uint id [[vertex_id]], device const float4* data [[buffer(1)]]) {
+                const float2 positions[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(positions[id] * data[0].w, 0, 1);
+            }
+            fragment float4 fs_main(float4 position [[position]],
+                texture2d<float, access::read> child [[texture(0)]],
+                device const float4* data [[buffer(1)]]) {
+                return data[511] * child.read(uint2(position.xy)).r;
+            }
+        "#;
+        let mut renderer =
+            MetalRenderer::new_headless(Arc::new(Mutex::new(InstanceBufferPool::default())))?;
+        let viewport = size(DevicePixels(16), DevicePixels(8));
+        let bounds = Bounds::new(Point::default(), size(ScaledPixels(8.), ScaledPixels(8.)));
+        let id = CanvasCaptureId(1);
+        let mut records = vec![[0.; 4]; 512];
+        records[0][3] = 1.;
+        for (color, pixel) in [
+            ([0.25, 0.5, 1., 1.], [64, 128, 255, 255]),
+            ([0., 1., 0.5, 1.], [0, 255, 128, 255]),
+        ] {
+            records[511] = color;
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(gpui::Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: gpui::red().into(),
+                ..Default::default()
+            });
+            scene
+                .end_canvas_capture_with_resources(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages: Vec::new(),
+                        composite: CanvasEffectPass {
+                            id: gpui::CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas shader data fixture".into(),
+                            metal_source: Some(shader.into()),
+                            wgsl_source: None,
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "fs_main".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                    None,
+                    Some(CanvasShaderBuffer::new(records.clone().into())),
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            assert_eq!(
+                renderer
+                    .render_scene_to_image(&scene, viewport)?
+                    .get_pixel(4, 4)
+                    .0,
+                pixel
+            );
+        }
+        Ok(())
     }
 
     #[test]

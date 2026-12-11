@@ -11,7 +11,8 @@ use crate::{
 };
 use smallvec::SmallVec;
 use std::{
-    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, time::Duration,
+    collections::VecDeque, fmt::Debug, iter::Peekable, ops::Range, rc::Rc, slice, sync::Arc,
+    time::Duration,
 };
 
 #[expect(missing_docs)]
@@ -256,6 +257,30 @@ pub struct CanvasFrameHistory {
     pub step: u64,
 }
 
+/// Immutable data shared by the vertex and fragment stages of a Canvas capture.
+///
+/// Each record is a tightly packed group of four 32-bit floats. The native
+/// backends expose the same records as an MSL `device const float4*` in
+/// buffer slot 1, a read-only WGSL storage buffer at group 0 binding 5,
+/// or HLSL `StructuredBuffer<float4>` at `t3`.
+#[derive(Clone, Debug)]
+pub struct CanvasShaderBuffer(Arc<[[f32; 4]]>);
+
+impl CanvasShaderBuffer {
+    /// Takes a shared slice so cached paint can replay the buffer without
+    /// copying the data on the CPU.
+    pub fn new(records: Arc<[[f32; 4]]>) -> Self {
+        Self(records)
+    }
+
+    /// The tightly packed record bytes for the native renderer.
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: Records are initialized f32 arrays with no padding. Their
+        // lifetime matches the shared slice, and u8 needs no additional alignment.
+        unsafe { slice::from_raw_parts(self.0.as_ptr().cast(), std::mem::size_of_val(&*self.0)) }
+    }
+}
+
 /// Recorded subtree operation range captured offscreen and composited through an effect pass.
 #[derive(Clone, Debug)]
 pub struct CanvasCaptureRange {
@@ -277,6 +302,8 @@ pub struct CanvasCaptureRange {
     pub stages: Vec<CanvasEffectStage>,
     /// Optional retained stage output from the previous simulation step.
     pub history: Option<CanvasFrameHistory>,
+    /// Optional read-only data shared by every pass in the chain.
+    pub shader_buffer: Option<CanvasShaderBuffer>,
 }
 
 impl CanvasCaptureRange {
@@ -302,6 +329,15 @@ impl CanvasCaptureRange {
                 let count = if self.is_history_stage(index) { 2 } else { 1 };
                 total.checked_add(stage.texture_bytes()?.checked_mul(count)?)
             })
+    }
+
+    /// Payload bytes beyond the original capture texture.
+    pub fn additional_gpu_bytes(&self) -> Option<usize> {
+        self.stage_texture_bytes()?.checked_add(
+            self.shader_buffer
+                .as_ref()
+                .map_or(0, |data| data.bytes().len()),
+        )
     }
 }
 
@@ -528,6 +564,31 @@ impl Scene {
         chain: CanvasEffectChain,
         history: Option<CanvasFrameHistory>,
     ) -> Result<(), &'static str> {
+        self.end_canvas_capture_with_resources(
+            start_op,
+            id,
+            bounds,
+            content_mask,
+            scale_factor,
+            chain,
+            history,
+            None,
+        )
+    }
+
+    /// Registers a capture with optional retained history and read-only shader data.
+    #[allow(clippy::too_many_arguments)]
+    pub fn end_canvas_capture_with_resources(
+        &mut self,
+        start_op: usize,
+        id: CanvasCaptureId,
+        bounds: Bounds<ScaledPixels>,
+        content_mask: ContentMask<ScaledPixels>,
+        scale_factor: f32,
+        chain: CanvasEffectChain,
+        history: Option<CanvasFrameHistory>,
+        shader_buffer: Option<CanvasShaderBuffer>,
+    ) -> Result<(), &'static str> {
         self.register_canvas_capture(CanvasCaptureRange {
             id,
             bounds,
@@ -538,6 +599,7 @@ impl Scene {
             sampling: chain.sampling,
             stages: chain.stages,
             history,
+            shader_buffer,
         })
     }
 
@@ -582,6 +644,13 @@ impl Scene {
                 .get(history.stage)
                 .ok_or("invalid Canvas history stage")?;
             bytes = bytes.and_then(|total| total.checked_add(stage.texture_bytes()?));
+        }
+        if let Some(data) = &capture.shader_buffer {
+            let len = data.bytes().len();
+            if len == 0 {
+                return Err("empty Canvas shader buffer");
+            }
+            bytes = bytes.and_then(|total| total.checked_add(len));
         }
         if !bytes.is_some_and(|bytes| bytes <= caps.max_capture_bytes) {
             return Err("canvas capture allocation exceeds backend byte budget");
@@ -1974,6 +2043,67 @@ mod tests {
         let subscene = next.build_subscene(0..1);
         assert_eq!(subscene.quads[0].bounds, bounds);
         assert!(subscene.canvas_captures().is_empty());
+    }
+
+    #[test]
+    fn canvas_buffer_is_budgeted_and_shared_when_paint_replays() {
+        let bounds = square(0.);
+        let id = CanvasCaptureId(1);
+        let mask = ContentMask { bounds };
+        let chain = CanvasEffectChain {
+            sampling: CanvasCaptureSampling::Base,
+            stages: Vec::new(),
+            composite: CanvasEffectPass {
+                id: CanvasEffectId(id.0),
+                capture_id: id,
+                bounds,
+                content_mask: mask,
+                shader_label: "data fixture".into(),
+                metal_source: None,
+                wgsl_source: None,
+                hlsl_source: None,
+                vertex_entry: "vs_main".into(),
+                fragment_entry: "fs_main".into(),
+                uniforms: Vec::new(),
+                transparent_overlay: false,
+            },
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(0.));
+        let register = |scene: &mut Scene, bounds, data| {
+            scene.end_canvas_capture_with_resources(
+                0,
+                id,
+                bounds,
+                ContentMask { bounds },
+                1.,
+                chain.clone(),
+                None,
+                Some(data),
+            )
+        };
+        let data = CanvasShaderBuffer::new(vec![[1., 2., 3., 4.]; 512].into());
+        assert_eq!(
+            register(&mut scene, bounds, CanvasShaderBuffer::new(Arc::from([]))),
+            Err("empty Canvas shader buffer"),
+        );
+        let max = Bounds::new(
+            Point::default(),
+            size(ScaledPixels(4096.), ScaledPixels(4096.)),
+        );
+        assert_eq!(
+            register(&mut scene, max, data.clone()),
+            Err("canvas capture allocation exceeds backend byte budget"),
+        );
+        register(&mut scene, bounds, data.clone()).unwrap();
+        scene.finish();
+
+        let mut replay = Scene::default();
+        replay.replay(0..scene.len(), &scene);
+        let capture = &replay.canvas_captures()[0];
+        assert_eq!(capture.additional_gpu_bytes(), Some(8192));
+        let recorded = capture.shader_buffer.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&recorded.0, &data.0));
     }
 
     #[test]

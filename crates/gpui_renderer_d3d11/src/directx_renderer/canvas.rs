@@ -10,24 +10,26 @@ use windows::{
         Foundation::RECT,
         Graphics::{
             Direct3D::{
-                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D, Fxc::D3DCompile,
-                ID3DBlob,
+                D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_BUFFER,
+                D3D_SRV_DIMENSION_TEXTURE2D, Fxc::D3DCompile, ID3DBlob,
             },
             Direct3D11::{
                 D3D11_BIND_CONSTANT_BUFFER, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
                 D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-                D3D11_BUFFER_DESC, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE,
-                D3D11_CULL_NONE, D3D11_FILL_SOLID, D3D11_FORMAT_SUPPORT_MIP_AUTOGEN,
-                D3D11_RASTERIZER_DESC, D3D11_RESOURCE_MISC_GENERATE_MIPS,
+                D3D11_BUFFER_DESC, D3D11_BUFFER_SRV, D3D11_BUFFER_SRV_0, D3D11_BUFFER_SRV_1,
+                D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_CPU_ACCESS_WRITE, D3D11_CULL_NONE,
+                D3D11_FILL_SOLID, D3D11_FORMAT_SUPPORT_MIP_AUTOGEN, D3D11_RASTERIZER_DESC,
+                D3D11_RESOURCE_MISC_BUFFER_STRUCTURED, D3D11_RESOURCE_MISC_GENERATE_MIPS,
                 D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0,
-                D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_DYNAMIC,
-                D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11Device, ID3D11PixelShader,
-                ID3D11RasterizerState, ID3D11RenderTargetView, ID3D11SamplerState,
-                ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+                D3D11_SUBRESOURCE_DATA, D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+                D3D11_USAGE_DYNAMIC, D3D11_USAGE_IMMUTABLE, D3D11_VIEWPORT, ID3D11BlendState,
+                ID3D11Buffer, ID3D11Device, ID3D11PixelShader, ID3D11RasterizerState,
+                ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
+                ID3D11Texture2D, ID3D11VertexShader,
             },
             Dxgi::Common::{
                 DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                DXGI_SAMPLE_DESC,
+                DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
             },
         },
     },
@@ -84,7 +86,7 @@ impl CanvasDirectXState {
             .texture_bytes(width, height, 4)
             .and_then(|capture_bytes| {
                 captures.iter().try_fold(capture_bytes, |total, capture| {
-                    total.checked_add(capture.stage_texture_bytes()?)
+                    total.checked_add(capture.additional_gpu_bytes()?)
                 })
             });
         ensure!(
@@ -228,6 +230,11 @@ impl CanvasDirectXState {
         };
 
         let device = &devices.device;
+        let shader_buffer = capture
+            .shader_buffer
+            .as_ref()
+            .map(|data| create_shader_buffer(device, data.bytes()))
+            .transpose()?;
         let composite = self.pipeline(
             device,
             pass.hlsl_source.as_ref(),
@@ -286,6 +293,7 @@ impl CanvasDirectXState {
                     uniforms: &stage.uniforms,
                     textures: [&source, &original, history_input],
                     sampler,
+                    shader_buffer: shader_buffer.as_ref(),
                 },
             )?;
             source = target.sample.clone();
@@ -300,6 +308,7 @@ impl CanvasDirectXState {
                 uniforms: &pass.uniforms,
                 textures: [&source, &original, history_input],
                 sampler,
+                shader_buffer: shader_buffer.as_ref(),
             },
         )?;
         if let Some(entry) = self.histories.get_mut(&capture.id) {
@@ -382,9 +391,13 @@ impl CanvasDirectXState {
             context.PSSetSamplers(0, Some(&[draw.sampler.cloned()]));
             context
                 .PSSetShaderResources(0, Some(&draw.textures.map(|texture| Some(texture.clone()))));
+            let shader_buffer = [draw.shader_buffer.cloned()];
+            context.VSSetShaderResources(3, Some(&shader_buffer));
+            context.PSSetShaderResources(3, Some(&shader_buffer));
             context.Draw(3, 0);
             // A stage output can be bound as an input by the next draw.
-            context.PSSetShaderResources(0, Some(&[None, None, None]));
+            context.VSSetShaderResources(3, Some(&[None]));
+            context.PSSetShaderResources(0, Some(&[None, None, None, None]));
             context.RSSetState(rasterizer_state.as_ref());
         }
         Ok(())
@@ -399,6 +412,44 @@ struct CanvasDraw<'a> {
     uniforms: &'a [u8],
     textures: [&'a ID3D11ShaderResourceView; 3],
     sampler: Option<&'a ID3D11SamplerState>,
+    shader_buffer: Option<&'a ID3D11ShaderResourceView>,
+}
+
+fn create_shader_buffer(device: &ID3D11Device, bytes: &[u8]) -> Result<ID3D11ShaderResourceView> {
+    const STRIDE: u32 = 16;
+    let byte_width = u32::try_from(bytes.len()).context("Canvas shader data is too large")?;
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: byte_width,
+        Usage: D3D11_USAGE_IMMUTABLE,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+        StructureByteStride: STRIDE,
+        ..Default::default()
+    };
+    let initial = D3D11_SUBRESOURCE_DATA {
+        pSysMem: bytes.as_ptr().cast(),
+        ..Default::default()
+    };
+    let mut buffer = None;
+    // SAFETY: The validated records supply all ByteWidth bytes before CreateBuffer returns.
+    unsafe { device.CreateBuffer(&desc, Some(&initial), Some(&mut buffer))? };
+    let buffer = buffer.context("creating Direct3D Canvas shader data")?;
+    let view_desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D_SRV_DIMENSION_BUFFER,
+        Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D11_BUFFER_SRV {
+                Anonymous1: D3D11_BUFFER_SRV_0 { FirstElement: 0 },
+                Anonymous2: D3D11_BUFFER_SRV_1 {
+                    NumElements: byte_width / STRIDE,
+                },
+            },
+        },
+    };
+    let mut view = None;
+    // SAFETY: This view covers exactly the initialized records of the structured buffer.
+    unsafe { device.CreateShaderResourceView(&buffer, Some(&view_desc), Some(&mut view))? };
+    view.context("creating Direct3D Canvas shader data view")
 }
 
 fn stage_format(stage: &CanvasEffectStage) -> DXGI_FORMAT {

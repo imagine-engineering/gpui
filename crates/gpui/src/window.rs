@@ -5452,7 +5452,7 @@ impl Window {
         bounds: Bounds<Pixels>,
         paint_children: impl FnOnce(&mut Self) -> (R, Option<crate::CanvasEffectChain>),
     ) -> Result<R, &'static str> {
-        self.paint_canvas_chain(id, bounds, None, paint_children)
+        self.paint_canvas_chain(id, bounds, None, None, paint_children)
     }
 
     /// Paints a live child once and runs a filter chain with retained history.
@@ -5487,7 +5487,24 @@ impl Window {
         history: crate::CanvasFrameHistory,
         paint_children: impl FnOnce(&mut Self) -> (R, Option<crate::CanvasEffectChain>),
     ) -> Result<R, &'static str> {
-        self.paint_canvas_chain(id, bounds, Some(history), paint_children)
+        self.paint_canvas_chain(id, bounds, Some(history), None, paint_children)
+    }
+
+    /// Paints the child once and passes a read-only GPU buffer to the filter
+    /// chain. Use this for effect data that needs more than the uniform payload.
+    ///
+    /// See [`crate::CanvasShaderBuffer`] for the native shader bindings.
+    pub fn paint_canvas_effect_chain_with_buffer<R>(
+        &mut self,
+        id: crate::CanvasCaptureId,
+        bounds: Bounds<Pixels>,
+        chain: crate::CanvasEffectChain,
+        data: crate::CanvasShaderBuffer,
+        paint_children: impl FnOnce(&mut Self) -> R,
+    ) -> Result<R, &'static str> {
+        self.paint_canvas_chain(id, bounds, None, Some(data), |window| {
+            (paint_children(window), Some(chain))
+        })
     }
 
     fn paint_canvas_chain<R>(
@@ -5495,6 +5512,7 @@ impl Window {
         id: crate::CanvasCaptureId,
         bounds: Bounds<Pixels>,
         history: Option<crate::CanvasFrameHistory>,
+        shader_buffer: Option<crate::CanvasShaderBuffer>,
         paint_children: impl FnOnce(&mut Self) -> (R, Option<crate::CanvasEffectChain>),
     ) -> Result<R, &'static str> {
         self.invalidator.debug_assert_paint();
@@ -5512,7 +5530,7 @@ impl Window {
         chain.composite.bounds = scaled_bounds;
         chain.composite.content_mask = content_mask.clone();
 
-        if !chain.stages.is_empty()
+        if (!chain.stages.is_empty() || shader_buffer.is_some())
             && !matches!(
                 self.canvas_capabilities().backend,
                 crate::CanvasBackendKind::Metal
@@ -5520,9 +5538,9 @@ impl Window {
                     | crate::CanvasBackendKind::DirectX,
             )
         {
-            return Err("Canvas intermediate stages are unavailable on this renderer");
+            return Err("Canvas effect resources are unavailable on this renderer");
         }
-        self.next_frame.scene.end_canvas_capture_with_history(
+        self.next_frame.scene.end_canvas_capture_with_resources(
             start_op,
             id,
             scaled_bounds,
@@ -5530,6 +5548,7 @@ impl Window {
             scale_factor,
             chain,
             history,
+            shader_buffer,
         )?;
         Ok(result)
     }

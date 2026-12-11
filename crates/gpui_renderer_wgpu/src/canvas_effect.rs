@@ -17,6 +17,7 @@ type PipelineKey = (
     SharedString,
     wgpu::TextureFormat,
     bool,
+    bool,
 );
 
 struct CanvasShader<'a> {
@@ -64,6 +65,7 @@ fn make_stage_target(device: &wgpu::Device, stage: &CanvasEffectStage) -> Canvas
 pub(super) struct CanvasEffects {
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    layout_with_buffer: Option<wgpu::BindGroupLayout>,
     pipelines: FxHashMap<PipelineKey, Option<wgpu::RenderPipeline>>,
     target: Option<CaptureTexture>,
     stages: Vec<CanvasStageTarget>,
@@ -78,60 +80,79 @@ struct CaptureTexture {
     sample_view: wgpu::TextureView,
 }
 
+fn canvas_bind_group_layout(device: &wgpu::Device, with_buffer: bool) -> wgpu::BindGroupLayout {
+    let visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
+    let entries = [
+        wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 1,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 2,
+            visibility,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 3,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        },
+        wgpu::BindGroupLayoutEntry {
+            binding: 5,
+            visibility,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        },
+    ];
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Canvas effect inputs"),
+        entries: &entries[..if with_buffer {
+            entries.len()
+        } else {
+            entries.len() - 1
+        }],
+    })
+}
+
 impl CanvasEffects {
     fn new(device: &wgpu::Device) -> Self {
-        let visibility = wgpu::ShaderStages::VERTEX_FRAGMENT;
-        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("Canvas effect inputs"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
+        let layout = canvas_bind_group_layout(device, false);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("Canvas linear sampler"),
             mag_filter: wgpu::FilterMode::Linear,
@@ -142,6 +163,7 @@ impl CanvasEffects {
         Self {
             layout,
             sampler,
+            layout_with_buffer: None,
             pipelines: FxHashMap::default(),
             target: None,
             stages: Vec::new(),
@@ -166,6 +188,7 @@ impl CanvasEffects {
         shader: CanvasShader<'_>,
         format: wgpu::TextureFormat,
         blend: bool,
+        with_buffer: bool,
     ) -> Option<wgpu::RenderPipeline> {
         let key = (
             shader.source.clone(),
@@ -173,6 +196,7 @@ impl CanvasEffects {
             shader.fragment.clone(),
             format,
             blend,
+            with_buffer,
         );
         if let Some(pipeline) = self.pipelines.get(&key) {
             return pipeline.clone();
@@ -185,9 +209,15 @@ impl CanvasEffects {
             label: Some(shader.label),
             source: wgpu::ShaderSource::Wgsl(key.0.as_ref().into()),
         });
+        let inputs = if with_buffer {
+            self.layout_with_buffer
+                .get_or_insert_with(|| canvas_bind_group_layout(device, true))
+        } else {
+            &self.layout
+        };
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Canvas effect pipeline layout"),
-            bind_group_layouts: &[Some(&self.layout)],
+            bind_group_layouts: &[Some(inputs)],
             immediate_size: 0,
         });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -440,6 +470,7 @@ struct CanvasEncoder<'a> {
     sampler: &'a wgpu::Sampler,
     capture: &'a wgpu::TextureView,
     history: Option<&'a wgpu::TextureView>,
+    shader_buffer: Option<&'a wgpu::Buffer>,
 }
 
 impl CanvasEncoder<'_> {
@@ -461,34 +492,42 @@ impl CanvasEncoder<'_> {
                 contents: &packed,
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+        let entries = [
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(input),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(self.sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(self.capture),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(self.history.unwrap_or(self.capture)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: self.shader_buffer.unwrap_or(&buffer).as_entire_binding(),
+            },
+        ];
         let bindings = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Canvas effect inputs"),
             layout: self.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(input),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::Sampler(self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::TextureView(self.capture),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::TextureView(
-                        self.history.unwrap_or(self.capture),
-                    ),
-                },
-            ],
+            entries: &entries[..if self.shader_buffer.is_some() {
+                entries.len()
+            } else {
+                entries.len() - 1
+            }],
         });
+
         let mut render = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("Canvas effect pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -546,7 +585,7 @@ impl WgpuRendererCore {
             .collect();
         let total_bytes = target_bytes.and_then(|target_bytes| {
             ranges.iter().try_fold(target_bytes, |total, capture| {
-                total.checked_add(capture.stage_texture_bytes()?)
+                total.checked_add(capture.additional_gpu_bytes()?)
             })
         });
         if width > limits.max_capture_dimension
@@ -563,10 +602,19 @@ impl WgpuRendererCore {
         let effects = self
             .canvas_effects
             .get_or_insert_with(|| CanvasEffects::new(&device));
+        let data_limit = device.limits().max_storage_buffer_binding_size as usize;
         let pipelines: Vec<_> = scene
             .canvas_captures()
             .iter()
             .map(|capture| {
+                let with_buffer = capture.shader_buffer.is_some();
+                if capture
+                    .shader_buffer
+                    .as_ref()
+                    .is_some_and(|data| data.bytes().len() > data_limit)
+                {
+                    return None;
+                }
                 let pass = &capture.effect_pass;
                 let composite = effects.pipeline(
                     &device,
@@ -578,6 +626,7 @@ impl WgpuRendererCore {
                     },
                     format,
                     true,
+                    with_buffer,
                 )?;
                 let intermediate = capture
                     .stages
@@ -593,6 +642,7 @@ impl WgpuRendererCore {
                             },
                             stage_format(stage),
                             false,
+                            with_buffer,
                         )
                     })
                     .collect::<Option<Vec<_>>>()?;
@@ -610,6 +660,7 @@ impl WgpuRendererCore {
         let mip_pipeline = (mip_levels > 1).then(|| effects.mip_pipeline(&device, format));
         let layout = effects.layout.clone();
         let sampler = effects.sampler.clone();
+        let layout_with_buffer = effects.layout_with_buffer.clone();
         let mut cursor = 0;
         let mut load = wgpu::LoadOp::Clear(clear_color);
 
@@ -674,12 +725,26 @@ impl WgpuRendererCore {
                 .canvas_effects
                 .as_ref()
                 .and_then(|effects| effects.histories.get(&capture.id));
+            let shader_buffer = capture.shader_buffer.as_ref().map(|data| {
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Canvas shader data"),
+                    contents: data.bytes(),
+                    usage: wgpu::BufferUsages::STORAGE,
+                })
+            });
             let draw = CanvasEncoder {
                 device: &device,
-                layout: &layout,
+                layout: if shader_buffer.is_some() {
+                    layout_with_buffer
+                        .as_ref()
+                        .expect("Canvas storage pipeline has an input layout")
+                } else {
+                    &layout
+                },
                 sampler: &sampler,
                 capture: sampled,
                 history: history.map(|pair| &pair.previous.1),
+                shader_buffer: shader_buffer.as_ref(),
             };
             let mut source = sampled;
             for (index, (stage, pipeline)) in capture.stages.iter().zip(&intermediate).enumerate() {
@@ -764,6 +829,84 @@ mod tests {
             return textureSample(content, linear_sampler, in.uv).bgra;
         }
     "#;
+
+    #[test]
+    fn canvas_wgpu_samples_shader_data_larger_than_uniform_capacity() -> Result<()> {
+        use gpui::CanvasShaderBuffer;
+
+        let shader = r#"
+            @group(0) @binding(1) var child: texture_2d<f32>;
+            @group(0) @binding(5) var<storage, read> data: array<vec4f>;
+            @vertex fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
+                let vertices = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+                return vec4f(vertices[index] * data[0].w, 0, 1);
+            }
+            @fragment fn fs_main(@builtin(position) position: vec4f) -> @location(0) vec4f {
+                return data[511] * textureLoad(child, vec2i(position.xy), 0).r;
+            }
+        "#;
+        let mut renderer = WgpuHeadlessRenderer::new()?;
+        let viewport = size(DevicePixels(16), DevicePixels(8));
+        let bounds = Bounds::new(
+            point(ScaledPixels(0.), ScaledPixels(0.)),
+            size(ScaledPixels(8.), ScaledPixels(8.)),
+        );
+        let id = CanvasCaptureId(1);
+        let mut records = vec![[0.; 4]; 512];
+        records[0][3] = 1.;
+        for (color, pixel) in [
+            ([0.25, 0.5, 1., 1.], [64, 128, 255, 255]),
+            ([0., 1., 0.5, 1.], [0, 255, 128, 255]),
+        ] {
+            records[511] = color;
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(Quad {
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: red().into(),
+                ..Default::default()
+            });
+            scene
+                .end_canvas_capture_with_resources(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages: Vec::new(),
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas shader data fixture".into(),
+                            metal_source: None,
+                            wgsl_source: Some(shader.into()),
+                            hlsl_source: None,
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "fs_main".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                    None,
+                    Some(CanvasShaderBuffer::new(records.clone().into())),
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            assert_eq!(
+                renderer
+                    .render_scene_to_image(&scene, viewport)?
+                    .get_pixel(4, 4)
+                    .0,
+                pixel
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn canvas_wgpu_samples_an_ordered_filter_chain_and_original_capture() -> Result<()> {

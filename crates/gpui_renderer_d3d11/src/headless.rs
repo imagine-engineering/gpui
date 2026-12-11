@@ -507,6 +507,74 @@ mod tests {
     }
 
     #[test]
+    fn canvas_d3d11_samples_shader_data_larger_than_uniform_capacity() -> Result<()> {
+        use gpui::{
+            CanvasCaptureId, CanvasCaptureSampling, CanvasEffectChain, CanvasEffectId,
+            CanvasEffectPass, CanvasShaderBuffer,
+        };
+
+        let shader = r#"
+            Texture2D<float4> child : register(t0);
+            StructuredBuffer<float4> data : register(t3);
+            float4 vs_main(uint id : SV_VertexID) : SV_Position {
+                const float2 positions[3] = {float2(-1, -1), float2(3, -1), float2(-1, 3)};
+                return float4(positions[id] * data[0].w, 0, 1);
+            }
+            float4 fs_main(float4 position : SV_Position) : SV_Target0 {
+                return data[511] * child.Load(int3(position.xy, 0)).r;
+            }
+        "#;
+        let mut renderer = D3D11HeadlessRenderer::new()?;
+        let child = solid_quad(0., 0., 8., 8., gpui::red());
+        let bounds = child.bounds;
+        let id = CanvasCaptureId(1);
+        let mut records = vec![[0.; 4]; 512];
+        records[0][3] = 1.;
+        for (color, pixel) in [
+            ([0.25, 0.5, 1., 1.], [64, 128, 255, 255]),
+            ([0., 1., 0.5, 1.], [0, 255, 128, 255]),
+        ] {
+            records[511] = color;
+            let mut scene = Scene::default();
+            let start = scene.begin_canvas_capture();
+            scene.insert_primitive(child);
+            scene
+                .end_canvas_capture_with_resources(
+                    start,
+                    id,
+                    bounds,
+                    ContentMask { bounds },
+                    1.,
+                    CanvasEffectChain {
+                        sampling: CanvasCaptureSampling::Base,
+                        stages: Vec::new(),
+                        composite: CanvasEffectPass {
+                            id: CanvasEffectId(id.0),
+                            capture_id: id,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            shader_label: "Canvas shader data fixture".into(),
+                            metal_source: None,
+                            wgsl_source: None,
+                            hlsl_source: Some(shader.into()),
+                            vertex_entry: "vs_main".into(),
+                            fragment_entry: "fs_main".into(),
+                            uniforms: Vec::new(),
+                            transparent_overlay: false,
+                        },
+                    },
+                    None,
+                    Some(CanvasShaderBuffer::new(records.clone().into())),
+                )
+                .map_err(anyhow::Error::msg)?;
+            scene.finish();
+            let image = renderer.render_scene_to_image(&scene, device_size(16, 8))?;
+            assert_eq!(image.get_pixel(4, 4).0, pixel);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn canvas_d3d11_history_advances_once_per_step_and_resets_on_absence() -> Result<()> {
         use gpui::{
             CanvasCaptureId, CanvasCaptureSampling, CanvasEffectId, CanvasEffectPass,
